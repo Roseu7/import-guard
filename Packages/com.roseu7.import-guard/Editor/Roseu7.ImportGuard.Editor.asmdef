@@ -1,0 +1,16 @@
+{
+    "name": "Roseu7.ImportGuard.Editor",
+    "rootNamespace": "Roseu7.ImportGuard",
+    "references": [],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

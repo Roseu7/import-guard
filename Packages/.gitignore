@@ -1,0 +1,5 @@
+/*/
+!com.vrchat.core.*
+
+# 配布するパッケージ
+!com.roseu7.import-guard

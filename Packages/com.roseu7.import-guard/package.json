@@ -1,0 +1,20 @@
+{
+  "name": "com.roseu7.import-guard",
+  "displayName": "Import Guard",
+  "version": "1.0.0",
+  "unity": "2022.3",
+  "description": ".unitypackageのスクリプトやDLL、Assetsの外へ書き込むファイルを、コンパイルの前に保留します。保留したファイルは、確かめてパッケージごとに「追加」を押したときだけプロジェクトに入ります。",
+  "author": {
+    "name": "Roseu7",
+    "url": "https://github.com/Roseu7"
+  },
+  "license": "MIT",
+  "licensesUrl": "https://github.com/Roseu7/import-guard/blob/main/LICENSE",
+  "changelogUrl": "https://github.com/Roseu7/import-guard/releases",
+  "documentationUrl": "https://github.com/Roseu7/import-guard#readme",
+  "keywords": [
+    "security",
+    "unitypackage",
+    "import"
+  ]
+}
