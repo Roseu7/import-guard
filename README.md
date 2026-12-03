@@ -14,7 +14,7 @@ https://roseu7.github.io/import-guard/index.json
 
 VCCに追加するのはこのURLだけにしてください。
 ほかの場所で配られているものは、中身が書き換えられているおそれがあります。
-<!-- BOOTHのURLは公開後に追記 -->
+[BOOTH](https://rosmoire.booth.pm/items/9287144)でも、VCCへの追加とVPAIでの導入に使うファイルを無料で配っています。
 
 ## 使い方
 
