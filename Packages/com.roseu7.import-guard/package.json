@@ -1,7 +1,7 @@
 {
   "name": "com.roseu7.import-guard",
   "displayName": "Import Guard",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "unity": "2022.3",
   "description": ".unitypackageのスクリプトやDLL、Assetsの外へ書き込むファイルを、コンパイルの前に保留します。保留したファイルは、確かめてパッケージごとに「追加」を押したときだけプロジェクトに入ります。",
   "author": {

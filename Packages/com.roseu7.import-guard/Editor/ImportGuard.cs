@@ -12,7 +12,7 @@ namespace Roseu7.ImportGuard
 {
     /// <summary>
     /// .unitypackageの読み込みで入ってくるスクリプト・DLLと、Assetsの外（Packages/manifest.jsonなど）へ書き込むファイルを、
-    /// コンパイルされる前にAssetsの外の隔離フォルダ（プロジェクト直下のPackageQuarantine）へ移して保留する。人が隔離ウィンドウで追加を選んだものだけをプロジェクトへ書き込む。
+    /// コンパイルされる前にAssetsの外（プロジェクト直下のPackageQuarantine）へ移して保留する。人が「パッケージの保留」ウィンドウで追加を選んだものだけをプロジェクトへ書き込む。
     /// </summary>
     /// <remarks>
     /// AssetPostprocessorでは間に合わない（Unity 2022.3.22f1の実測で、OnPreprocessAsset/OnPostprocessAllAssetsより先に
@@ -22,7 +22,7 @@ namespace Roseu7.ImportGuard
     /// 画面ありの読み込みと画面なしの AssetDatabase.ImportPackage(path, false) の両方で同じ経路を通る。
     /// 画面ありではインポート画面が開いた時点でimportPackageStartedが呼ばれ、Cancelするとその回の保留を消す。
     /// Temp/Export Package はUnityの内部仕様なので、Unityを上げるときは保留が効くか確かめ直すこと。
-    /// 隔離フォルダの作りは「PackageQuarantine/&lt;日時&gt;/info.json」と「PackageQuarantine/&lt;日時&gt;/files/&lt;連番&gt;_&lt;ファイル名&gt;」。
+    /// 保留先のフォルダの作りは「PackageQuarantine/&lt;日時&gt;/info.json」と「PackageQuarantine/&lt;日時&gt;/files/&lt;連番&gt;_&lt;ファイル名&gt;」。
     /// </remarks>
     [InitializeOnLoad]
     public static class ImportGuard
@@ -30,11 +30,11 @@ namespace Roseu7.ImportGuard
         // .rspはコンパイラ引数（アナライザーの追加など）を変えられるので対象に含める
         static readonly string[] TargetExtensions = { ".cs", ".dll", ".asmdef", ".asmref", ".rsp" };
         const string PendingWindowKey = "Roseu7.ImportGuard.ShowWindow";
-        // 「パッケージ名\n隔離フォルダ」。Cancelの知らせが別のパッケージの保留を消さないよう、名前と組で持つ
+        // 「パッケージ名\n保留先のフォルダ」。Cancelの知らせが別のパッケージの保留を消さないよう、名前と組で持つ
         const string CurrentImportKey = "Roseu7.ImportGuard.CurrentImport";
         const string InfoFileName = "info.json";
         const string FilesDirName = "files";
-        const string MenuPath = "Tools/パッケージの隔離";
+        const string MenuPath = "Tools/パッケージの保留";
 
         // ほかのエディタ拡張がカレントディレクトリを変えても狂わないよう、プロジェクトの場所はAssetsから求める
         public static readonly string ProjectRoot = Path.GetFullPath(Path.Combine(Application.dataPath, ".."));
@@ -119,7 +119,7 @@ namespace Roseu7.ImportGuard
             }
             catch (Exception e)
             {
-                Debug.LogWarning($"[Import Guard] 「{name}」の読み込みはキャンセルされましたが、保留していたファイルを削除できませんでした。「パッケージの隔離」ウィンドウから削除してください（{e.Message}）。");
+                Debug.LogWarning($"[Import Guard] 「{name}」の読み込みはキャンセルされましたが、保留していたファイルを削除できませんでした。「パッケージの保留」ウィンドウから削除してください（{e.Message}）。");
             }
             ImportGuardWindow.ReloadOpenWindows();
         }
@@ -204,7 +204,7 @@ namespace Roseu7.ImportGuard
                     var assetPath = NormalizeInProject(raw);
                     if (assetPath == null)
                     {
-                        // ..でプロジェクトの外を指す項目。Unityも書き込まずに飛ばす（実測）が、隔離先へ移すとそこからはみ出すので移さない
+                        // ..でプロジェクトの外を指す項目。Unityも書き込まずに飛ばす（実測）が、保留先へ移すとそこからはみ出すので移さない
                         if (!rejected.Contains(raw)) rejected.Add(raw);
                         entry.Delete(true);
                         continue;
@@ -478,7 +478,7 @@ namespace Roseu7.ImportGuard
             public bool Same;
         }
 
-        /// <summary>追加したときの読み出し元と書き込み先。記録が壊れたり書き換えられたりしていても、隔離フォルダの外やプロジェクトの外には触らない</summary>
+        /// <summary>追加したときの読み出し元と書き込み先。記録が壊れたり書き換えられたりしていても、保留先のフォルダの外やプロジェクトの外には触らない</summary>
         public static List<AddItem> PlanAdd(Batch batch)
         {
             var items = new List<AddItem>();
@@ -557,7 +557,7 @@ namespace Roseu7.ImportGuard
             }
             catch (Exception e)
             {
-                warnings.Add($"保留していたファイルを削除できませんでした（{e.Message}）。開いているファイルを閉じてから「パッケージの隔離」ウィンドウで削除してください。");
+                warnings.Add($"保留していたファイルを削除できませんでした（{e.Message}）。開いているファイルを閉じてから「パッケージの保留」ウィンドウで削除してください。");
             }
             RefreshKnownReasons();
             return warnings.Count == 0 ? null : $"{plan.Count}件の追加は終わりました。\n" + string.Join("\n", warnings);

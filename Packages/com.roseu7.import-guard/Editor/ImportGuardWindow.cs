@@ -22,10 +22,10 @@ namespace Roseu7.ImportGuard
         Vector2 scroll;
         Vector2 approvedScroll;
 
-        [MenuItem("Tools/パッケージの隔離")]
+        [MenuItem("Tools/パッケージの保留")]
         public static void Open()
         {
-            var w = GetWindow<ImportGuardWindow>("パッケージの隔離");
+            var w = GetWindow<ImportGuardWindow>("パッケージの保留");
             w.minSize = new Vector2(600, 360);
             w.Reload();
         }
