@@ -4,7 +4,9 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading.Tasks;
 using UnityEditor;
+using UnityEditorInternal;
 using UnityEngine;
 using Debug = UnityEngine.Debug;
 
@@ -16,6 +18,8 @@ namespace Roseu7.ImportGuard
 
         readonly Dictionary<string, (bool Clean, string Text)> scanResults = new Dictionary<string, (bool Clean, string Text)>();
         readonly HashSet<string> expanded = new HashSet<string>();
+        readonly Dictionary<string, (string Stamp, Task<Inspection> Task)> inspections = new Dictionary<string, (string, Task<Inspection>)>();
+        bool inspecting;
         List<ImportGuard.Batch> batches = new List<ImportGuard.Batch>();
         List<ImportGuard.ApprovedEntry> approved = new List<ImportGuard.ApprovedEntry>();
         bool showApproved;
@@ -45,8 +49,54 @@ namespace Roseu7.ImportGuard
             // 新しく追加したものを上に出す
             approved = ImportGuard.ApprovedStore.Load();
             approved.Reverse();
+            var active = new HashSet<string>(batches.Where(b => b.Files.Count > 0).Select(b => b.Dir));
+            foreach (var dir in inspections.Keys.Where(d => !active.Contains(d)).ToList())
+            {
+                inspections.Remove(dir);
+                scanResults.Remove(dir);
+            }
+            foreach (var batch in batches) Inspect(batch, false);
             Repaint();
         }
+
+        void Inspect(ImportGuard.Batch batch, bool again)
+        {
+            if (batch.Files.Count == 0) return;
+            // 前に出るたびに読み直すので、保留したファイルが変わっていなければ前の結果をそのまま使う
+            string Stamp(string path)
+            {
+                var file = new FileInfo(path);
+                return file.Exists ? $"{file.Length} {file.LastWriteTimeUtc.Ticks}" : "-";
+            }
+            var stamp = batch.Files.Count + "\n" + string.Join("\n", batch.Files.Take(Inspection.MaxFiles).Select(rel =>
+            {
+                var path = batch.StoredPath(rel);
+                return $"{rel}\n{path}\n{Stamp(path)} {Stamp(path + ".meta")}";
+            }));
+            if (inspections.TryGetValue(batch.Dir, out var before))
+            {
+                if (before.Stamp != stamp) scanResults.Remove(batch.Dir);
+                else if (!again && !before.Task.IsFaulted && !before.Task.IsCanceled) return;
+            }
+            inspections[batch.Dir] = (stamp, Inspection.Start(batch, again));
+            lastCompleted = -1;
+            inspecting = true;
+        }
+
+        void Update()
+        {
+            if (!inspecting) return;
+            var completed = inspections.Values.Count(i => i.Task.IsCompleted);
+            if (completed == lastCompleted && completed != inspections.Count) return;
+            lastCompleted = completed;
+            inspecting = completed != inspections.Count;
+            Repaint();
+        }
+
+        int lastCompleted;
+
+        Inspection Result(ImportGuard.Batch batch) =>
+            inspections.TryGetValue(batch.Dir, out var i) && i.Task.Status == TaskStatus.RanToCompletion ? i.Task.Result : null;
 
         void OnGUI()
         {
@@ -140,7 +190,7 @@ namespace Roseu7.ImportGuard
             if (batch.Failed.Count > 0)
                 EditorGUILayout.HelpBox("保留に失敗した項目があります。\n" + string.Join("\n", batch.Failed), MessageType.Error);
             if (batch.Rejected.Count > 0)
-                EditorGUILayout.HelpBox("プロジェクトの外を指していたので読み込まずに捨てた項目があります（ふつうのパッケージには入っていません）。\n" + string.Join("\n", batch.Rejected), MessageType.Warning);
+                EditorGUILayout.HelpBox(string.Join("\n", batch.Rejected.Select(ImportGuard.RejectionText)), MessageType.Warning);
 
             var isExpanded = expanded.Contains(batch.Dir);
             // 初めてのものを先に並べて、確かめるべきものが折りたたみに隠れないようにする
@@ -155,6 +205,8 @@ namespace Roseu7.ImportGuard
                 if (!expanded.Remove(batch.Dir)) expanded.Add(batch.Dir);
             }
 
+            DrawInspection(batch);
+
             var hasScan = scanResults.TryGetValue(batch.Dir, out var scan);
             // 検出なし以外（検出・検査エラー・起動失敗）はすべて赤で目立たせる
             if (hasScan) EditorGUILayout.HelpBox(scan.Text, scan.Clean ? MessageType.None : MessageType.Error);
@@ -165,9 +217,9 @@ namespace Roseu7.ImportGuard
                 // ファイルを渡すとfilesの中を開いた状態になる（フォルダを渡すとその親が開く）
                 if (GUILayout.Button("フォルダを開く"))
                     EditorUtility.RevealInFinder(batch.Files.Count > 0 ? batch.StoredPath(batch.Files[0]) : batch.Dir);
-                if (GUILayout.Button(new GUIContent("相談用に一覧をコピー", "保留先とファイルの一覧、失敗の記録をコピーします。ファイルの中身は入りません。")))
+                if (GUILayout.Button(new GUIContent("相談用に一覧をコピー", "保留先とファイルの一覧、調べた結果、失敗の記録をコピーします。ファイルの中身は入りません。")))
                 {
-                    EditorGUIUtility.systemCopyBuffer = ImportGuard.ClipboardText(batch, hasScan ? scan.Text : null);
+                    EditorGUIUtility.systemCopyBuffer = ImportGuard.ClipboardText(batch, Result(batch)?.ClipboardText(), hasScan ? scan.Text : null);
                     ShowNotification(new GUIContent("コピーしました"), 1.5);
                 }
                 if (Application.platform == RuntimePlatform.WindowsEditor && batch.Files.Count > 0 && GUILayout.Button("Defenderで検査"))
@@ -201,6 +253,72 @@ namespace Roseu7.ImportGuard
             }
         }
 
+        void DrawInspection(ImportGuard.Batch batch)
+        {
+            if (!inspections.TryGetValue(batch.Dir, out var inspection)) return;
+            if (!inspection.Task.IsCompleted)
+            {
+                EditorGUILayout.LabelField("中身を調べています…（待たずに操作できます）", EditorStyles.miniLabel);
+                return;
+            }
+            var result = Result(batch);
+            using (new EditorGUILayout.HorizontalScope())
+            {
+                EditorGUILayout.LabelField(new GUIContent("調べて分かったこと", "コードを実行せずに読んだ結果です。良し悪しは判定しません。"), EditorStyles.boldLabel);
+                GUILayout.FlexibleSpace();
+                if (GUILayout.Button("調べ直す", EditorStyles.miniButton, GUILayout.Width(70))) Inspect(batch, true);
+            }
+            if (result == null)
+            {
+                EditorGUILayout.HelpBox($"調べられませんでした（{inspection.Task.Exception?.GetBaseException().Message ?? "中断しました"}）。", MessageType.Error);
+                return;
+            }
+
+            var attention = result.Attention.ToList();
+            if (attention.Count == 0 && result.Unread.Count > 0)
+                EditorGUILayout.HelpBox("読めなかった部分があります。追加する前に下の一覧を確認してください。", MessageType.Warning);
+            else if (attention.Count == 0)
+                EditorGUILayout.LabelField("先に知らせたい処理は見つかりませんでした。見落としもあるので、安全という意味ではありません。", EditorStyles.wordWrappedMiniLabel);
+            else
+            {
+                EditorGUILayout.LabelField("先に確かめてほしいところ（ふつうのツールでも使うことがあります）", EditorStyles.wordWrappedMiniLabel);
+                DrawFindings(batch, attention, "warn");
+            }
+            if (result.Unread.Count > 0 && Foldout(batch, "unread", $"読めなかったところ（{result.Unread.Count}件）"))
+                foreach (var u in result.Unread) EditorGUILayout.LabelField(u, EditorStyles.wordWrappedMiniLabel);
+            var others = result.Findings.Where(f => !f.Attention).ToList();
+            if (others.Count > 0 && Foldout(batch, "others", $"ほかに使っている機能（{others.Select(f => f.Hit.kind).Distinct().Count()}種類）"))
+                DrawFindings(batch, others, "other");
+        }
+
+        bool Foldout(ImportGuard.Batch batch, string key, string label)
+        {
+            key = batch.Dir + "\n" + key;
+            var open = expanded.Contains(key);
+            var now = EditorGUILayout.Foldout(open, new GUIContent(label, label), true);
+            if (now && !open) expanded.Add(key);
+            if (!now && open) expanded.Remove(key);
+            return now;
+        }
+
+        void DrawFindings(ImportGuard.Batch batch, List<CodeFinding> findings, string group)
+        {
+            using var _ = new EditorGUI.IndentLevelScope();
+            foreach (var kind in findings.GroupBy(f => (Kind: f.Hit.kind, When: f.Hit.kind == CodeKind.Host ? CodeTrigger.Unknown : f.Trigger)))
+            {
+                if (!Foldout(batch, group + kind.Key, Inspection.Summary(kind.Key.Kind, kind))) continue;
+                foreach (var f in kind.Take(50))
+                    using (new EditorGUILayout.HorizontalScope())
+                    {
+                        EditorGUILayout.LabelField(Inspection.Describe(f), EditorStyles.wordWrappedMiniLabel);
+                        // DLLは開いても読めないので、行番号のあるスクリプトだけ
+                        if (f.Hit.line > 0 && GUILayout.Button("開く", EditorStyles.miniButton, GUILayout.Width(40)))
+                            InternalEditorUtility.OpenFileAtLineExternal(batch.StoredPath(f.File), f.Hit.line);
+                    }
+                if (kind.Count() > 50) EditorGUILayout.LabelField($"ほか{kind.Count() - 50}件", EditorStyles.miniLabel);
+            }
+        }
+
         static bool ConfirmDiscard(ImportGuard.Batch batch) =>
             EditorUtility.DisplayDialog("削除",
                 batch.Files.Count > 0
@@ -213,7 +331,7 @@ namespace Roseu7.ImportGuard
             try
             {
                 var plan = ImportGuard.PlanAdd(batch);
-                if (!ConfirmAdd(batch, plan, scan)) return;
+                if (!ConfirmAdd(batch, plan, Result(batch), scan)) return;
                 var warning = ImportGuard.Add(batch, plan);
                 if (warning != null)
                 {
@@ -227,6 +345,7 @@ namespace Roseu7.ImportGuard
             }
             catch (Exception e)
             {
+                scanResults.Remove(batch.Dir);
                 EditorUtility.DisplayDialog("追加できませんでした", e.Message, "OK");
             }
             Reload();
@@ -239,15 +358,23 @@ namespace Roseu7.ImportGuard
             var inside = files.Where(f => f.StartsWith("Assets/", StringComparison.Ordinal)).ToList();
             var cs = inside.Count(f => f.TrimEnd('.', ' ').EndsWith(".cs", StringComparison.OrdinalIgnoreCase));
             var dll = inside.Count(f => f.TrimEnd('.', ' ').EndsWith(".dll", StringComparison.OrdinalIgnoreCase));
+            var winmd = inside.Count(f => f.TrimEnd('.', ' ').EndsWith(".winmd", StringComparison.OrdinalIgnoreCase));
+            var native = inside.Count(f => f.TrimEnd('.', ' ').EndsWith(".dylib", StringComparison.OrdinalIgnoreCase)
+                                           || f.TrimEnd('.', ' ').EndsWith(".so", StringComparison.OrdinalIgnoreCase));
             var parts = new List<string>();
             if (cs > 0) parts.Add($"C#スクリプト{cs}件");
-            if (dll > 0) parts.Add($"DLL{dll}件（中身は直接読めません）");
-            if (inside.Count - cs - dll > 0) parts.Add($"コンパイルの設定ファイル{inside.Count - cs - dll}件");
+            if (dll > 0) parts.Add($"DLL{dll}件");
+            if (winmd > 0) parts.Add($"WinMDファイル{winmd}件");
+            if (native > 0) parts.Add($"ネイティブプラグイン{native}件（.dylib / .so）");
+            var byGuid = inside.Count(f => !ImportGuard.IsTarget(f));
+            var settings = inside.Count - cs - dll - winmd - native - byGuid;
+            if (settings > 0) parts.Add($"コンパイルの設定ファイル{settings}件");
+            if (byGuid > 0) parts.Add($"既存の保留対象とGUIDが一致するファイル{byGuid}件");
             if (outside > 0) parts.Add($"Assetsの外{outside}件（ふつうのパッケージには入っていません）");
             return string.Join(" / ", parts);
         }
 
-        static bool ConfirmAdd(ImportGuard.Batch batch, List<ImportGuard.AddItem> plan, (bool Clean, string Text)? scan)
+        static bool ConfirmAdd(ImportGuard.Batch batch, List<ImportGuard.AddItem> plan, Inspection inspection, (bool Clean, string Text)? scan)
         {
             var changed = plan.Where(p => p.Overwrite && !p.Same).Select(p => p.Dest).ToList();
             var same = plan.Count(p => p.Same);
@@ -255,8 +382,15 @@ namespace Roseu7.ImportGuard
             var outside = plan.Where(p => !p.Dest.StartsWith("Assets/", StringComparison.Ordinal)).Select(p => p.Dest).ToList();
             var msg = new StringBuilder();
             if (scan.HasValue && !scan.Value.Clean) msg.Append("注意: Defenderの検査で脅威が見つかったか、エラーが起きています。\n\n");
-            if (batch.Failed.Count > 0 || batch.Rejected.Count > 0) msg.Append("注意: このパッケージには保留に失敗した項目か、プロジェクトの外を指す項目がありました。\n\n");
+            if (batch.Failed.Count > 0 || batch.Rejected.Count > 0) msg.Append("注意: 保留に失敗した項目か、読み込みから除外した項目があります。\n\n");
             msg.Append($"「{batch.PackageName}」の{plan.Count}件をプロジェクトに追加します。\n新規{added}件 / 中身が変わる上書き{changed.Count}件 / 同じ中身（変化なし）{same}件\n");
+            if (inspection == null) msg.Append("\n注意: この中身の解析結果を取得できていません。\n");
+            else if (!inspection.Covers(plan)) msg.Append("\n注意: 未検査のファイルか、検査時と中身が異なるファイルがあります。\n");
+            else
+            {
+                if (inspection.Unread.Count > 0) msg.Append($"\n注意: 読めなかったところが{inspection.Unread.Count}件あります。\n");
+                if (inspection.Attention.Any()) msg.Append("\n先に確かめてほしいところ:\n").Append(List(inspection.Attention.GroupBy(f => f.Hit.kind).Select(g => Inspection.Summary(g.Key, g)).ToList()));
+            }
             if (changed.Count > 0) msg.Append("\n中身が変わるファイル:\n").Append(List(changed));
             if (outside.Count > 0) msg.Append("\nAssetsの外（パッケージの設定など）へ書き込むファイル:\n").Append(List(outside));
             msg.Append("\nUnityのインポート画面でチェックを外したものも、ここにあれば追加されます。");

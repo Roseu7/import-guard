@@ -28,7 +28,7 @@ namespace Roseu7.ImportGuard
     public static class ImportGuard
     {
         // .rspはコンパイラ引数（アナライザーの追加など）を変えられるので対象に含める
-        static readonly string[] TargetExtensions = { ".cs", ".dll", ".asmdef", ".asmref", ".rsp" };
+        static readonly string[] TargetExtensions = { ".cs", ".dll", ".winmd", ".dylib", ".so", ".asmdef", ".asmref", ".rsp" };
         const string PendingWindowKey = "Roseu7.ImportGuard.ShowWindow";
         // 「パッケージ名\n保留先のフォルダ」。Cancelの知らせが別のパッケージの保留を消さないよう、名前と組で持つ
         const string CurrentImportKey = "Roseu7.ImportGuard.CurrentImport";
@@ -70,14 +70,21 @@ namespace Roseu7.ImportGuard
             public Dictionary<string, string> StoredNames = new Dictionary<string, string>();
             /// <summary>元のパス → 既知の理由。初めてのファイルは入らない</summary>
             public Dictionary<string, string> KnownReasons = new Dictionary<string, string>();
-            /// <summary>プロジェクトの外を指していたので捨てた項目</summary>
+            /// <summary>追加を許可せず展開先から除外した項目のpathname</summary>
             public List<string> Rejected = new List<string>();
             /// <summary>保留の途中で失敗した項目と理由</summary>
             public List<string> Failed = new List<string>();
             /// <summary>記録を読めなかったときの理由。読めたならnull</summary>
             public string Broken;
             public string FilesDir => Path.Combine(Dir, FilesDirName);
-            public string StoredPath(string rel) => Path.Combine(FilesDir, StoredNames[rel]);
+            public string StoredPath(string rel)
+            {
+                var stored = StoredNames[rel];
+                if (string.IsNullOrEmpty(stored) || stored.TrimEnd('.', ' ').Length == 0 ||
+                    stored != Path.GetFileName(stored) || stored.Contains('\\') || stored.Contains(':'))
+                    throw new InvalidDataException($"保留ファイルの保存名が不正です: {stored}");
+                return Path.Combine(FilesDir, stored);
+            }
         }
 
         static ImportGuard()
@@ -97,8 +104,11 @@ namespace Roseu7.ImportGuard
             ImportGuardWindow.Open();
         }
 
+        static int importGeneration;
+
         static void OnImportPackageFinished()
         {
+            importGeneration++;
             SessionState.EraseString(CurrentImportKey);
             OpenWindowIfPending();
         }
@@ -106,6 +116,7 @@ namespace Roseu7.ImportGuard
         // インポート画面でCancelしたなら何も読み込んでいないので、その回の保留は要らない
         static void OnImportPackageCancelled(string packageName)
         {
+            importGeneration++;
             var current = SessionState.GetString(CurrentImportKey, "").Split('\n');
             // 開始の知らせは拡張子なしのフルパス、Cancelの知らせは名前だけを渡してくる（実測）ので、ファイル名でそろえて比べる
             if (current.Length != 2 || Path.GetFileName(current[0]) != Path.GetFileName(packageName)) return;
@@ -126,10 +137,16 @@ namespace Roseu7.ImportGuard
 
         static void OnImportPackageStarted(string packageName)
         {
+            importGeneration++;
             SessionState.EraseString(CurrentImportKey);
+            InspectPackage(packageName, true);
+        }
+
+        static void InspectPackage(string packageName, bool canRetry)
+        {
             try
             {
-                QuarantineExtracted(packageName);
+                QuarantineExtracted(packageName, canRetry);
             }
             catch (Exception e)
             {
@@ -137,14 +154,23 @@ namespace Roseu7.ImportGuard
             }
         }
 
-        // 予期しない失敗で項目ごとの判断ができないときは、展開フォルダごと消してパッケージを丸ごと読み込ませない
+        // 再試行に必要な展開情報を部分的に消さないよう、削除より先にディレクトリを退避する。
+        static void Detach(string path)
+        {
+            var detached = Path.Combine(ProjectRoot, "Temp", "ImportGuard-" + Guid.NewGuid().ToString("N"));
+            Directory.Move(path, detached);
+            try { Directory.Delete(detached, true); }
+            catch (Exception e) { Debug.LogWarning($"[Import Guard] 退避先を削除できませんでした: {detached}（{e.Message}）"); }
+        }
+
         static void BlockWholePackage(string packageName, Exception error)
         {
             var name = Path.GetFileName(packageName);
             string reason;
             try
             {
-                if (Directory.Exists(ExtractRoot)) Directory.Delete(ExtractRoot, true);
+                try { Detach(ExtractRoot); }
+                catch (IOException) { Directory.Delete(ExtractRoot, true); }
                 reason = $"予期しないエラーで、保留するかどうか判断できませんでした。安全のため、このパッケージの読み込みを丸ごと止めました（{error.Message}）。もう一度読み込むか配布元に確認してください。";
             }
             catch (Exception e2)
@@ -168,25 +194,27 @@ namespace Roseu7.ImportGuard
             EditorUtility.DisplayDialog("パッケージの保留に失敗", $"{name}\n{reason}", "OK");
         }
 
-        static void QuarantineExtracted(string packageName)
+        static void QuarantineExtracted(string packageName, bool canRetry)
         {
             var name = Path.GetFileName(packageName);
             // 1回の読み込みで展開フォルダが2つ作られ（実測）、どちらから写すかは分からないので両方から抜く。
             // 読み込みが終わるとUnityがTemp/Export Packageを片付けるので、ここにあるのは今回の展開だけ
             var entries = Directory.Exists(ExtractRoot)
-                ? new DirectoryInfo(ExtractRoot).GetDirectories().SelectMany(d => d.GetDirectories()).Where(e => File.Exists(Path.Combine(e.FullName, "pathname"))).ToList()
+                ? new DirectoryInfo(ExtractRoot).GetDirectories().SelectMany(d => d.GetDirectories()).ToList()
                 : new List<DirectoryInfo>();
-            if (entries.Count == 0)
+            if (entries.Count == 0 || entries.Any(e => !File.Exists(Path.Combine(e.FullName, "pathname"))))
             {
-                const string reason = "Unityの展開フォルダ（Temp/Export Package）に中身が見つからず保留できませんでした。Unityの読み込みの仕組みが変わったのかもしれません。このパッケージのスクリプトは読み込まれた可能性があります。";
-                var dir = CreateBatchDir();
-                var record = new BatchRecord { packageName = name };
-                record.failed.Add(reason);
-                WriteRecord(dir, record);
-                SessionState.SetString(CurrentImportKey, packageName + "\n" + dir);
-                SessionState.SetBool(PendingWindowKey, true);
-                Debug.LogError($"[Import Guard] {name}: {reason}");
-                EditorUtility.DisplayDialog("パッケージの保留に失敗", $"{name}\n{reason}\n\nインポート画面が開いているならCancelを押せば読み込みを止められます。", "OK");
+                if (!canRetry)
+                    throw new InvalidDataException("Unityの展開先を確認できません。インポート画面が開いたらCancelを押してください。");
+
+                // 2022.3.22f1では開始通知の後、Unityがコピーする前にdelayCallが走る。
+                // 別の読み込みに切り替わった場合はその展開先を操作しない。
+                var generation = importGeneration;
+                Debug.LogWarning($"[Import Guard] {name}: 展開先を確認できないため再試行します。");
+                EditorApplication.delayCall += () =>
+                {
+                    if (generation == importGeneration) InspectPackage(packageName, false);
+                };
                 return;
             }
 
@@ -194,27 +222,50 @@ namespace Roseu7.ImportGuard
             var rejected = new List<string>();
             var failed = new List<string>();
             var targets = new List<(DirectoryInfo Entry, string AssetPath)>();
+            var requireReview = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var entry in entries)
             {
                 string raw = null;
                 try
                 {
                     // pathnameの2行目以降に付加情報が入るパッケージがあるので1行目だけ使う
-                    raw = File.ReadAllText(Path.Combine(entry.FullName, "pathname")).Split('\r', '\n')[0].Trim();
-                    var assetPath = NormalizeInProject(raw);
-                    if (assetPath == null)
+                    using (var reader = new StreamReader(Path.Combine(entry.FullName, "pathname")))
                     {
-                        // ..でプロジェクトの外を指す項目。Unityも書き込まずに飛ばす（実測）が、保留先へ移すとそこからはみ出すので移さない
+                        var line = new StringBuilder();
+                        int c;
+                        while ((c = reader.Read()) >= 0 && c != '\r' && c != '\n')
+                        {
+                            if (line.Length >= 32768) throw new InvalidDataException("書き込み先のパスが長すぎます");
+                            line.Append((char)c);
+                        }
+                        raw = line.ToString();
+                    }
+                    // 本体の書き込み先が.metaの項目だけを除外する。通常の付随ファイルasset.metaは残す。
+                    var assetPath = IsMetaPath(raw) ? null : NormalizeInProject(raw.Trim());
+                    if (assetPath == null || IsMetaPath(assetPath))
+                    {
+                        // プロジェクト外を指す項目も、保留先からはみ出すので移さない。
                         if (!rejected.Contains(raw)) rejected.Add(raw);
                         entry.Delete(true);
                         continue;
                     }
-                    if (!IsTarget(assetPath) || !File.Exists(Path.Combine(entry.FullName, "asset"))) continue;
+                    if (!File.Exists(Path.Combine(entry.FullName, "asset"))) continue;
+                    // どちらのGUIDをUnityが採用するかに依存しない。拡張子が変わる場合は既知の中身でも確認する。
+                    var folderGuid = entry.Name;
+                    var metaGuid = MetaGuid(Path.Combine(entry.FullName, "asset.meta"));
+                    var folderDest = ExistingPath(folderGuid);
+                    var sameGuid = string.Equals(folderGuid, metaGuid, StringComparison.OrdinalIgnoreCase);
+                    var metaDest = sameGuid ? folderDest : ExistingPath(metaGuid);
+                    var byPath = IsTarget(assetPath);
+                    if (!byPath && !IsGuardedExisting(folderDest) && !IsGuardedExisting(metaDest)) continue;
+                    if (!byPath || (!sameGuid && metaGuid != null) || DifferentExtension(assetPath, folderDest) ||
+                        DifferentExtension(assetPath, metaDest))
+                        requireReview.Add(assetPath);
                     targets.Add((entry, assetPath));
                 }
                 catch (Exception e)
                 {
-                    DropFailedEntry(entry, raw, e, failed);
+                    DropFailedEntry(packageName, entry, raw, e, failed);
                 }
             }
             if (targets.Count == 0 && rejected.Count == 0 && failed.Count == 0) return;
@@ -243,10 +294,10 @@ namespace Roseu7.ImportGuard
                     continue;
                 }
                 firstPrints[assetPath] = print;
-                known[assetPath] = KnownReason(assetFile, metaFile, assetPath, approved);
+                known[assetPath] = requireReview.Contains(assetPath) ? null : KnownReason(assetFile, metaFile, assetPath, approved);
             }
             foreach (var c in conflicts)
-                failed.Add($"同じ場所に複数のファイルがあり、同じものだと確かめられなかったので、1つ目だけを保留し、ほかは読み込まずに捨てました。配布元に確かめてください（{c}）");
+                failed.Add($"同じ場所に複数のファイルがあり、中身の一致を確認できませんでした。配布元に確かめてください（{c}）");
             if (rejected.Count == 0 && failed.Count == 0 && known.Values.All(r => r != null))
             {
                 Debug.Log($"[Import Guard] 「{name}」のスクリプト・DLLなど{known.Count}件は保留せずに読み込みます。どれもプロジェクトにあるものか前に追加したものと同じ中身です。\n" +
@@ -281,7 +332,7 @@ namespace Roseu7.ImportGuard
                 }
                 catch (Exception e)
                 {
-                    DropFailedEntry(entry, assetPath, e, failed);
+                    DropFailedEntry(packageName, entry, assetPath, e, failed);
                 }
             }
 
@@ -297,41 +348,51 @@ namespace Roseu7.ImportGuard
                   $"追加するまでプレハブがMissing Scriptになることがありますが、そのコンポーネントは消さないでください。" +
                   "このあとUnityが「Package does not contain valid asset for: …」とエラーを出すことがあります。保留したファイルによるものなので問題ありません。" +
                   $"\n保留先: {batchDir}"
-                : $"[Import Guard] 「{name}」に読み込まずに捨てた項目があります。メニュー「{MenuPath}」で確かめてください。");
+                : $"[Import Guard] 「{name}」に保留できなかった項目があります。メニュー「{MenuPath}」で確かめてください。");
             foreach (var p in moved.Keys) log.Append("\n").Append(p);
             if (rejected.Count > 0 || failed.Count > 0)
-                Debug.LogError(log + "\n" + string.Join("\n", rejected.Select(r => "プロジェクトの外を指していたので読み込まずに捨てました: " + r).Concat(failed)));
+                Debug.LogError(log + "\n" + string.Join("\n", rejected.Select(RejectionText).Concat(failed)));
             else
                 Debug.LogWarning(log.ToString());
             SessionState.SetBool(PendingWindowKey, true);
         }
 
         // 移せなかったものも読み込ませない。素通りさせると保留の意味がなくなる
-        static void DropFailedEntry(DirectoryInfo entry, string label, Exception error, List<string> failed)
+        static void DropFailedEntry(string packageName, DirectoryInfo entry, string label, Exception error, List<string> failed)
         {
             label ??= entry.Name;
             // 2つの展開フォルダに同じ項目があるので、捨てられた失敗は1回だけ記録する
             var alreadyRecorded = failed.Any(f => f.StartsWith(label + ": ", StringComparison.Ordinal));
             try
             {
-                entry.Delete(true);
-                if (!alreadyRecorded) failed.Add($"{label}: 保留の途中で失敗したので読み込まずに捨てました（{error.Message}）");
+                Detach(entry.FullName);
             }
-            catch (Exception e2)
+            catch (Exception moveError)
             {
-                failed.Add($"{label}: 保留できず読み込みも止められなかったため、読み込まれた可能性があります（{error.Message} / {e2.Message}）");
+                var path = entry.FullName;
+                var generation = importGeneration;
+                EditorApplication.delayCall += () =>
+                {
+                    if (generation != importGeneration) return;
+                    try { Detach(path); }
+                    catch (Exception e) { BlockWholePackage(packageName, new IOException($"{moveError.Message} / {e.Message}", e)); }
+                };
+                if (!alreadyRecorded) failed.Add($"{label}: 保留できなかったため、展開先からの除外を再試行します（{error.Message}）。");
+                return;
             }
+            if (!alreadyRecorded) failed.Add($"{label}: 保留できなかったため展開先から除外しました（{error.Message}）");
         }
 
         /// <summary>保留せずに通してよい既知の中身なら、その理由。初めてならnull</summary>
         static string KnownReason(string assetFile, string metaFile, string assetPath, HashSet<string> approved)
         {
             // Assetsの外は、同じ中身でも置かれた状況で意味が変わる（manifest.jsonなど）ので、毎回保留する
-            if (!assetPath.StartsWith("Assets/", StringComparison.Ordinal)) return null;
+            if (!assetPath.StartsWith("Assets/", StringComparison.Ordinal) || !IsTarget(assetPath)) return null;
             try
             {
                 var fingerprint = Fingerprint(assetFile, metaFile);
                 var existing = RestorePath(metaFile);
+                if (DifferentExtension(assetPath, existing)) return null;
                 if (existing != null)
                 {
                     var existingFull = Path.Combine(ProjectRoot, existing);
@@ -352,22 +413,79 @@ namespace Roseu7.ImportGuard
         /// </summary>
         public static string Fingerprint(string assetFile, string metaFile)
         {
-            var meta = File.Exists(metaFile)
-                ? string.Join("\n", File.ReadAllLines(metaFile).Where(l => !l.StartsWith("guid:") && !l.StartsWith("timeCreated:")))
-                : "";
-            using var sha = System.Security.Cryptography.SHA256.Create();
-            var data = File.ReadAllBytes(assetFile).Concat(new byte[] { 0 }).Concat(Encoding.UTF8.GetBytes(meta)).ToArray();
-            return BitConverter.ToString(sha.ComputeHash(data)).Replace("-", "").ToLowerInvariant();
+            using var asset = File.OpenRead(assetFile);
+            return Fingerprint(asset, ReadMeta(metaFile));
         }
+
+        static byte[] ReadMeta(string path)
+        {
+            try
+            {
+                using var file = File.OpenRead(path);
+                if (file.Length > CodeInspector.MaxTextBytes) throw new InvalidDataException(".metaが4MBを超えています");
+                using var reader = new BinaryReader(file);
+                var bytes = reader.ReadBytes((int)file.Length);
+                if (bytes.Length != file.Length) throw new IOException(".metaの読み取り中に長さが変わりました");
+                return bytes;
+            }
+            catch (FileNotFoundException) { return null; }
+        }
+
+        static IEnumerable<string> MetaLines(byte[] bytes)
+        {
+            if (bytes == null) yield break;
+            using var reader = new StreamReader(new MemoryStream(bytes));
+            string line;
+            while ((line = reader.ReadLine()) != null) yield return line;
+        }
+
+        static string Fingerprint(byte[] asset, byte[] metadata)
+        {
+            using var stream = new MemoryStream(asset);
+            return Fingerprint(stream, metadata);
+        }
+
+        static string Fingerprint(Stream asset, byte[] metadata)
+        {
+            var meta = string.Join("\n", MetaLines(metadata).Where(l => !l.StartsWith("guid:") && !l.StartsWith("timeCreated:")));
+            using var sha = System.Security.Cryptography.SHA256.Create();
+            // 既存の承認記録と同じ順序（本体、区切りの0、メタデータ）で、本体の複製を作らずに計算する。
+            var buffer = new byte[(int)Math.Min(65536, Math.Max(1, asset.Length))];
+            int n;
+            while ((n = asset.Read(buffer, 0, buffer.Length)) != 0) sha.TransformBlock(buffer, 0, n, null, 0);
+            buffer[0] = 0;
+            sha.TransformBlock(buffer, 0, 1, null, 0);
+            var tail = Encoding.UTF8.GetBytes(meta);
+            sha.TransformFinalBlock(tail, 0, tail.Length);
+            return BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
+        }
+
+        static bool IsMetaPath(string path) => path.Trim().TrimEnd('.', ' ').EndsWith(".meta", StringComparison.OrdinalIgnoreCase);
+
+        internal static string RejectionText(string path) => IsMetaPath(path)
+            ? $"書き込み先が.metaのため除外しました: {path}"
+            : $"プロジェクトの外を指すため除外しました: {path}";
+
+        static bool DifferentExtension(string path, string existing) => existing != null &&
+            !string.Equals(Path.GetExtension(path.TrimEnd('.', ' ')), Path.GetExtension(existing), StringComparison.OrdinalIgnoreCase);
 
         // Assetsの外（Packages/manifest.jsonやpackage.jsonなど）は、Package Managerにネットからコードを取りに行かせられるので拡張子に関係なく保留する。
         // Windowsは書き込むときに末尾のドットと空白を落とす（evil.cs. → evil.cs）ので、落とした形で拡張子を見る
-        static bool IsTarget(string assetPath)
+        internal static bool IsTarget(string assetPath)
         {
-            var effective = assetPath.TrimEnd('.', ' ');
-            return !assetPath.StartsWith("Assets/", StringComparison.Ordinal)
-                   || TargetExtensions.Any(e => effective.EndsWith(e, StringComparison.OrdinalIgnoreCase));
+            return !assetPath.StartsWith("Assets/", StringComparison.Ordinal) || HasTargetExtension(assetPath);
         }
+
+        static bool HasTargetExtension(string path)
+        {
+            var effective = path.TrimEnd('.', ' ');
+            return TargetExtensions.Any(e => effective.EndsWith(e, StringComparison.OrdinalIgnoreCase));
+        }
+
+        // Packagesにある既存ファイルは場所だけで対象にしない。VPMで入れたツールの.unitypackage版は素材のGUIDも同じなので、画像まで毎回保留してしまう。
+        // package.jsonは依存先を変えてコードを取りに行かせられるので対象に残す
+        static bool IsGuardedExisting(string existing) => existing != null &&
+            (HasTargetExtension(existing) || string.Equals(Path.GetFileName(existing), "package.json", StringComparison.OrdinalIgnoreCase));
 
         /// <summary>pathnameをプロジェクト相対の / 区切りにそろえる。プロジェクトの外を指すならnull</summary>
         static string NormalizeInProject(string pathname)
@@ -419,6 +537,8 @@ namespace Roseu7.ImportGuard
                 {
                     if (string.IsNullOrEmpty(f.original) || string.IsNullOrEmpty(f.stored)) throw new InvalidDataException("ファイルの記録が欠けています");
                     batch.StoredNames.Add(f.original, f.stored);
+                    // 追加操作より前に自動解析が保留ファイルを読むため、読み込み時に検証する。
+                    batch.StoredPath(f.original);
                     if (!string.IsNullOrEmpty(f.known)) batch.KnownReasons.Add(f.original, f.known);
                 }
                 batch.Files = batch.StoredNames.Keys.OrderBy(p => p).ToList();
@@ -469,7 +589,8 @@ namespace Roseu7.ImportGuard
         public sealed class AddItem
         {
             public string Rel;
-            public string Src;
+            internal byte[] Asset;
+            internal byte[] Meta;
             /// <summary>プロジェクト相対の書き込み先</summary>
             public string Dest;
             /// <summary>書き込み先にファイルがある</summary>
@@ -481,31 +602,47 @@ namespace Roseu7.ImportGuard
         /// <summary>追加したときの読み出し元と書き込み先。記録が壊れたり書き換えられたりしていても、保留先のフォルダの外やプロジェクトの外には触らない</summary>
         public static List<AddItem> PlanAdd(Batch batch)
         {
-            var items = new List<AddItem>();
-            foreach (var rel in batch.Files)
-            {
-                var stored = batch.StoredNames[rel];
-                if (stored != Path.GetFileName(stored) || stored.Contains("..")) throw new InvalidDataException($"記録の保存名がおかしいため追加を中止しました: {stored}");
-                var src = batch.StoredPath(rel);
-                var dest = RestorePath(src + ".meta") ?? NormalizeInProject(rel);
-                if (dest == null || dest.StartsWith("PackageQuarantine/", StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException($"書き込み先がプロジェクトの外か保留先のフォルダの中なので追加を中止しました: {rel}");
-                var destFull = Path.Combine(ProjectRoot, dest);
-                var overwrite = File.Exists(destFull);
-                items.Add(new AddItem { Rel = rel, Src = src, Dest = dest, Overwrite = overwrite, Same = overwrite && SameContent(src, destFull) });
-            }
+            var items = ReadItems(batch).ToList();
             var duplicate = items.GroupBy(i => i.Dest, StringComparer.OrdinalIgnoreCase).FirstOrDefault(g => g.Count() > 1);
             if (duplicate != null) throw new InvalidDataException($"同じ場所に書き込むファイルが複数あるため追加を中止しました: {duplicate.Key}");
             return items;
         }
 
-        static bool SameContent(string src, string destFull)
+        static IEnumerable<AddItem> ReadItems(Batch batch)
+        {
+            // 確認から書き込みまで全件のバイト列を保持するので、確保する前に合計を制限する。
+            long remaining = Inspection.MaxBatchBytes;
+            foreach (var rel in batch.Files)
+            {
+                var src = batch.StoredPath(rel);
+                var meta = ReadMeta(src + ".meta");
+                using var reader = new BinaryReader(File.OpenRead(src));
+                var length = reader.BaseStream.Length;
+                remaining -= meta?.Length ?? 0;
+                if (length > remaining) throw new InvalidDataException("追加対象の合計が512MBを超えるため、保留したまま追加を中止しました。");
+                remaining -= length;
+                var asset = reader.ReadBytes((int)length);
+                if (asset.Length != length || reader.BaseStream.Length != length) throw new IOException("読み取り中にファイルの長さが変わりました");
+                var dest = RestorePath(meta) ?? NormalizeInProject(rel);
+                if (dest == null || dest.StartsWith("PackageQuarantine/", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException($"書き込み先がプロジェクトの外か保留先のフォルダの中なので追加を中止しました: {rel}");
+                var destFull = Path.Combine(ProjectRoot, dest);
+                var overwrite = File.Exists(destFull);
+                yield return new AddItem
+                {
+                    Rel = rel, Asset = asset, Meta = meta, Dest = dest, Overwrite = overwrite,
+                    Same = overwrite && SameContent(asset, meta, destFull)
+                };
+            }
+        }
+
+        static bool SameContent(byte[] asset, byte[] meta, string destFull)
         {
             try
             {
                 // 指紋はguidを除くので、guidも比べる。.metaごと上書きするため、guidが変わるとほかのアセットからの参照が切れる
-                return Fingerprint(src, src + ".meta") == Fingerprint(destFull, destFull + ".meta")
-                       && MetaGuid(src + ".meta") == MetaGuid(destFull + ".meta");
+                return Fingerprint(asset, meta) == Fingerprint(destFull, destFull + ".meta")
+                       && MetaGuid(meta) == MetaGuid(destFull + ".meta");
             }
             catch (Exception)
             {
@@ -520,6 +657,19 @@ namespace Roseu7.ImportGuard
         /// </summary>
         public static string Add(Batch batch, List<AddItem> plan)
         {
+            // 全件を先に照合し、照合後の差し替えも反映されないよう確認時のバイト列だけを使う。
+            const string changed = "確認中に保留ファイルか追加先が変わったため、追加を中止しました。内容をもう一度確認してください。";
+            if (batch.Files.Count != plan.Count) throw new InvalidDataException(changed);
+            var index = 0;
+            foreach (var now in ReadItems(batch))
+            {
+                var item = plan[index++];
+                if (item.Rel != now.Rel || item.Dest != now.Dest || item.Overwrite != now.Overwrite ||
+                    item.Same != now.Same || !item.Asset.SequenceEqual(now.Asset) ||
+                    (item.Meta == null) != (now.Meta == null) || (item.Meta != null && !item.Meta.SequenceEqual(now.Meta)))
+                    throw new InvalidDataException(changed);
+            }
+
             var done = 0;
             foreach (var item in plan)
             {
@@ -528,13 +678,12 @@ namespace Roseu7.ImportGuard
                 {
                     Directory.CreateDirectory(Path.GetDirectoryName(dest));
                     // パッケージの読み込みでも同じ場所は上書きされるので、上書きで書き込む
-                    File.Copy(item.Src, dest, true);
-                    if (File.Exists(item.Src + ".meta")) File.Copy(item.Src + ".meta", dest + ".meta", true);
+                    File.WriteAllBytes(dest, item.Asset);
+                    if (item.Meta != null) File.WriteAllBytes(dest + ".meta", item.Meta);
                     done++;
                 }
                 catch (Exception e)
                 {
-                    AssetDatabase.Refresh();
                     throw new IOException($"{plan.Count}件中{done}件を追加したところで止まりました。\n止まったファイル: {item.Dest}\n理由: {e.Message}\n保留していたファイルは残してあります。原因を取り除いてからもう一度追加できます。", e);
                 }
             }
@@ -544,7 +693,7 @@ namespace Roseu7.ImportGuard
             {
                 ApprovedStore.Add(plan
                     .Where(i => i.Dest.StartsWith("Assets/", StringComparison.Ordinal))
-                    .Select(i => new ApprovedEntry { hash = Fingerprint(i.Src, i.Src + ".meta"), file = i.Dest, package = batch.PackageName, added = DateTime.Now.ToString("yyyy/MM/dd HH:mm") }));
+                    .Select(i => new ApprovedEntry { hash = Fingerprint(i.Asset, i.Meta), file = i.Dest, package = batch.PackageName, added = DateTime.Now.ToString("yyyy/MM/dd HH:mm") }));
             }
             catch (Exception e)
             {
@@ -627,18 +776,27 @@ namespace Roseu7.ImportGuard
         }
 
         // 同じGUIDのアセットが別の場所にあれば、Unityの読み込みと同じくそちらを更新する（GUIDの重複を作らない）
-        static string RestorePath(string metaPath)
+        static string RestorePath(string metaPath) => RestorePath(ReadMeta(metaPath));
+
+        static string RestorePath(byte[] metadata) => ExistingPath(MetaGuid(metadata));
+
+        static string ExistingPath(string guid)
         {
-            var guid = MetaGuid(metaPath);
-            if (guid == null) return null;
+            if (string.IsNullOrEmpty(guid)) return null;
             var existing = AssetDatabase.GUIDToAssetPath(guid);
             return !string.IsNullOrEmpty(existing) && File.Exists(Path.Combine(ProjectRoot, existing)) ? existing : null;
         }
 
         static string MetaGuid(string metaPath)
         {
-            if (!File.Exists(metaPath)) return null;
-            var guidLine = File.ReadLines(metaPath).FirstOrDefault(l => l.StartsWith("guid:"));
+            // 画像を含む全項目を調べるため、大きな.metaもGUIDの行までしか読まない。
+            try { return File.ReadLines(metaPath).FirstOrDefault(l => l.StartsWith("guid:", StringComparison.Ordinal))?.Substring(5).Trim(); }
+            catch (FileNotFoundException) { return null; }
+        }
+
+        static string MetaGuid(byte[] meta)
+        {
+            var guidLine = MetaLines(meta).FirstOrDefault(l => l.StartsWith("guid:"));
             return guidLine?.Substring(5).Trim();
         }
 
@@ -683,7 +841,8 @@ namespace Roseu7.ImportGuard
             if (!rel.TrimEnd('.', ' ').EndsWith(".cs", StringComparison.OrdinalIgnoreCase)) return false;
             try
             {
-                return File.ReadAllText(batch.StoredPath(rel)).Contains("UnityEditor");
+                using var reader = new StreamReader(batch.StoredPath(rel));
+                return reader.BaseStream.Length <= CodeInspector.MaxTextBytes && reader.ReadToEnd().Contains("UnityEditor");
             }
             catch (Exception)
             {
@@ -691,7 +850,7 @@ namespace Roseu7.ImportGuard
             }
         }
 
-        public static string ClipboardText(Batch batch, string scanResult)
+        public static string ClipboardText(Batch batch, string inspection, string scanResult)
         {
             var sb = new StringBuilder();
             sb.AppendLine($".unitypackage「{batch.PackageName}」の読み込みで保留したスクリプト・DLLなどの一覧です。悪意のある処理や怪しい取得先（gitのURLや独自のレジストリ）がないか確認してください。" +
@@ -721,9 +880,10 @@ namespace Roseu7.ImportGuard
             }
             if (batch.Rejected.Count > 0)
             {
-                sb.AppendLine("プロジェクトの外を指していたので読み込まずに捨てた項目:");
-                foreach (var r in batch.Rejected) sb.AppendLine("- " + r);
+                sb.AppendLine("読み込みから除外した項目:");
+                foreach (var r in batch.Rejected) sb.AppendLine("- " + RejectionText(r));
             }
+            if (inspection != null) sb.Append(inspection);
             if (!string.IsNullOrEmpty(scanResult))
             {
                 sb.AppendLine("Defenderの検査結果:");

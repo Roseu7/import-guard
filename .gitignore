@@ -62,3 +62,8 @@ crashlytics-build.properties
 Assets/PackageMakerWindowData.asset*
 .idea
 .vscode
+
+# 解析のテスト（Unityが作るものではないので残す）
+!/tests/tests.csproj
+/tests/bin/
+/tests/obj/
