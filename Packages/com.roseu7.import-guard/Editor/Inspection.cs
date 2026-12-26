@@ -83,13 +83,24 @@ namespace Roseu7.ImportGuard
 
         static byte[] ReadInput(string path, int limit, ref long remainingBytes)
         {
-            using var stream = File.OpenRead(path);
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
             var size = stream.Length;
             if (size > limit) throw new IOException($"サイズが解析上限の{limit / 1024 / 1024}MBを超えています");
             if (Interlocked.Add(ref remainingBytes, -size) < 0) throw new IOException("1回の解析上限の512MBを超えています");
-            using var reader = new BinaryReader(stream);
-            var bytes = reader.ReadBytes((int)size);
-            if (bytes.Length != size || size != stream.Length) throw new IOException("読み取り中にファイルの長さが変わりました");
+            return ReadExact(stream, (int)size);
+        }
+
+        // 呼び出し元で長さと上限を確認済みの同じハンドルから読む。短いReadをEOFと取り違えない。
+        internal static byte[] ReadExact(FileStream stream, int size)
+        {
+            var bytes = new byte[size];
+            for (var at = 0; at < size;)
+            {
+                var read = stream.Read(bytes, at, size - at);
+                if (read == 0) throw new IOException("読み取り中にファイルの長さが変わりました");
+                at += read;
+            }
+            if (size != stream.Length) throw new IOException("読み取り中にファイルの長さが変わりました");
             return bytes;
         }
 
@@ -100,13 +111,21 @@ namespace Roseu7.ImportGuard
         /// <summary>種類ごとに1行へまとめる</summary>
         public static string Summary(CodeKind kind, IEnumerable<CodeFinding> findings)
         {
-            var list = findings.ToList();
-            var what = list.Select(f => f.Hit.what).Distinct().ToList();
-            var names = string.Join("、", what.Take(3).Select(w => w.Length > 40 ? w.Substring(0, 40) + "…" : w)) + (what.Count > 3 ? $"など{what.Count}種類" : "");
+            var names = new HashSet<string>();
+            var first = new List<string>(3);
+            CodeTrigger? when = null;
+            var mixed = false;
+            foreach (var finding in findings)
+            {
+                var name = finding.Hit.what;
+                if (names.Add(name) && first.Count < 3) first.Add(name);
+                if (when == null) when = finding.Trigger;
+                else if (when != finding.Trigger) mixed = true;
+            }
+            var text = string.Join("、", first.Select(w => w.Length > 40 ? w.Substring(0, 40) + "…" : w)) + (names.Count > 3 ? $"など{names.Count}種類" : "");
             // 接続先の一覧のように、動くきっかけに意味がないものには付けない
-            var when = list.Select(f => f.Trigger).Distinct().Take(2).ToList();
-            var timing = when.Count == 1 ? CodeInspector.TriggerText(when[0]) : "動くタイミングは処理ごとに異なります";
-            return CodeInspector.KindText(kind) + (kind == CodeKind.Host ? "" : $"（{timing}）") + ": " + names;
+            var timing = !mixed && when.HasValue ? CodeInspector.TriggerText(when.Value) : "動くタイミングは処理ごとに異なります";
+            return CodeInspector.KindText(kind) + (kind == CodeKind.Host ? "" : $"（{timing}）") + ": " + text;
         }
 
         public static string Describe(CodeFinding f)
@@ -144,20 +163,66 @@ namespace Roseu7.ImportGuard
             using var sha = SHA256.Create();
             sha.TransformBlock(header, 0, header.Length, null, 0);
             sha.TransformBlock(asset, 0, asset.Length, null, 0);
-            sha.TransformFinalBlock(meta ?? Array.Empty<byte>(), 0, meta?.Length ?? 0);
-            return BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
+            // TransformFinalBlockは入力のコピーを返す。大きな.metaは本体と同様に複製せず渡す。
+            if (meta != null) sha.TransformBlock(meta, 0, meta.Length, null, 0);
+            sha.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+            return Hex(sha.Hash);
         }
+
+        internal static string Hex(byte[] bytes) => string.Create(bytes.Length * 2, bytes, (text, data) =>
+        {
+            const string digits = "0123456789abcdef";
+            for (var i = 0; i < data.Length; i++)
+            {
+                text[i * 2] = digits[data[i] >> 4];
+                text[i * 2 + 1] = digits[data[i] & 15];
+            }
+        });
+
+        // 同じファイルの読み取りと利用日時の更新が競合すると、再解析と再保存を繰り返してしまう。
+        // このエディター内での排他に限る。別プロセスとの競合には引き続き一時ファイルと置換を使う。
+        // キーごとにロックを保持し続けず、固定数に分けて別のファイルは並列に扱う。
+        static readonly object[] Gates = Enumerable.Range(0, 64).Select(_ => new object()).ToArray();
+        static object Gate(string key) => Gates[key.GetHashCode() & (Gates.Length - 1)];
+
+        // 整理の列挙から削除まで、同じエディターで新しく公開した結果を古い一覧で消さない。
+        // 読み書きはキーのロックを取ってから共有で入る。整理はこのロックだけを排他で使う。
+        static readonly ReaderWriterLockSlim Catalog = new ReaderWriterLockSlim();
 
         public static FileReport Load(string key)
         {
             var path = Path.Combine(Dir, key + ".json");
+            lock (Gate(key))
+            {
+                Catalog.EnterReadLock();
+                try { return Restore(path); }
+                finally { Catalog.ExitReadLock(); }
+            }
+        }
+
+        static FileReport Restore(string path)
+        {
             try
             {
-                if (!File.Exists(path) || new FileInfo(path).Length > MaxEntryBytes) return null;
-                var report = JsonUtility.FromJson<FileReport>(File.ReadAllText(path));
-                if (report?.members == null || report.types == null || report.unread == null ||
-                    report.members.Any(m => m?.refs == null || m.hits == null || m.attributes == null) ||
-                    report.links == null || report.links.Any(l => l?.to == null || l.refs == null || l.refs.Any(string.IsNullOrEmpty) || l.type == null || l.name == null || l.member < -1 || l.member >= report.members.Count || l.to.Any(t => t < 0 || t >= report.links.Count))) return null;
+                if (!File.Exists(path)) return null;
+                string json;
+                using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1))
+                {
+                    var length = stream.Length;
+                    if (length > MaxEntryBytes) return null;
+                    json = CodeInspector.Decode(Inspection.ReadExact(stream, (int)length));
+                }
+                var report = JsonUtility.FromJson<FileReport>(json);
+                if (report?.members == null || report.types == null || report.unread == null || report.links == null) return null;
+                foreach (var m in report.members)
+                    if (m?.refs == null || m.hits == null || m.attributes == null) return null;
+                foreach (var link in report.links)
+                {
+                    if (link?.to == null || link.refs == null || link.type == null || link.name == null ||
+                        link.member < -1 || link.member >= report.members.Count) return null;
+                    foreach (var name in link.refs) if (string.IsNullOrEmpty(name)) return null;
+                    foreach (var i in link.to) if (i < 0 || i >= report.links.Count) return null;
+                }
                 File.SetLastWriteTimeUtc(path, DateTime.UtcNow); // 最近使ったものを残すための印
                 return report;
             }
@@ -181,10 +246,20 @@ namespace Roseu7.ImportGuard
                     var json = JsonUtility.ToJson(report);
                     if (Encoding.UTF8.GetByteCount(json) > Math.Min(limit, MaxEntryBytes)) return;
                     File.WriteAllText(tmp, json);
-                    if (File.Exists(path)) File.Replace(tmp, path, null);
-                    else File.Move(tmp, path);
+                    // 一時ファイルの書き込み中は別の読み取りを止めず、公開する瞬間だけ排他する。
+                    lock (Gate(key))
+                    {
+                        Catalog.EnterReadLock();
+                        try
+                        {
+                            if (File.Exists(path)) File.Replace(tmp, path, null);
+                            else File.Move(tmp, path);
+                            tmp = null; // 公開後は移動元がない。失敗したときだけ残ったファイルを調べる。
+                        }
+                        finally { Catalog.ExitReadLock(); }
+                    }
                 }
-                finally { if (File.Exists(tmp)) File.Delete(tmp); }
+                finally { if (tmp != null && File.Exists(tmp)) File.Delete(tmp); }
             }
             catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
             {
@@ -192,22 +267,32 @@ namespace Roseu7.ImportGuard
             }
         }
 
-        static List<FileInfo> Files() => Directory.Exists(Dir) ? new DirectoryInfo(Dir).GetFiles("*.json").ToList() : new List<FileInfo>();
+        static FileInfo[] Files() => Directory.Exists(Dir) ? new DirectoryInfo(Dir).GetFiles("*.json") : Array.Empty<FileInfo>();
 
         public static void Trim(long limit)
         {
+            Catalog.EnterWriteLock();
             try
             {
-                var files = Files().OrderByDescending(f => f.LastWriteTimeUtc).ToList();
+                var files = Files();
                 var total = 0L;
                 foreach (var f in files)
-                    if (total + f.Length > limit) f.Delete();
+                {
+                    total = checked(total + f.Length);
+                    if (total > limit) break;
+                }
+                if (total <= limit) return;
+                total = 0;
+                foreach (var f in files.OrderByDescending(f => f.LastWriteTimeUtc))
+                    if (total + f.Length > limit)
+                        f.Delete();
                     else total += f.Length;
             }
             catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
             {
                 // 別のUnityが使っているなら、次の機会に減らす
             }
+            finally { Catalog.ExitWriteLock(); }
         }
 
         [SettingsProvider]
@@ -219,7 +304,7 @@ namespace Roseu7.ImportGuard
             {
                 var files = Files();
                 size = files.Sum(f => f.Length);
-                count = files.Count;
+                count = files.Length;
             }
             return new SettingsProvider("Preferences/Import Guard", SettingsScope.User)
             {

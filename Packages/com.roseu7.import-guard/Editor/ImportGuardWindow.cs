@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading.Tasks;
 using UnityEditor;
@@ -18,7 +19,32 @@ namespace Roseu7.ImportGuard
 
         readonly Dictionary<string, (bool Clean, string Text)> scanResults = new Dictionary<string, (bool Clean, string Text)>();
         readonly HashSet<string> expanded = new HashSet<string>();
-        readonly Dictionary<string, (string Stamp, Task<Inspection> Task)> inspections = new Dictionary<string, (string, Task<Inspection>)>();
+        readonly Dictionary<string, (BatchStamp Stamp, Task<Inspection> Task)> inspections = new Dictionary<string, (BatchStamp, Task<Inspection>)>();
+
+        // LoadBatchesとStartは毎回新しいオブジェクトを返す。完了結果と保留記録を別々のキーにして、
+        // 同じディレクトリでの再解析や再読み込みでも、古い表示を引き継がず一緒に解放できるようにする。
+        readonly ConditionalWeakTable<ImportGuard.Batch, BatchView> views = new ConditionalWeakTable<ImportGuard.Batch, BatchView>();
+        readonly ConditionalWeakTable<Inspection, InspectionView> results = new ConditionalWeakTable<Inspection, InspectionView>();
+
+        sealed class BatchView
+        {
+            public string Summary;
+            public List<string> Files;
+        }
+
+        sealed class InspectionView
+        {
+            public List<FindingGroup> Attention, Others;
+            public int OtherKinds;
+        }
+
+        sealed class FindingGroup
+        {
+            public string Key, Label;
+            public CodeFinding[] First;
+            public int Count;
+        }
+
         bool inspecting;
         List<ImportGuard.Batch> batches = new List<ImportGuard.Batch>();
         List<ImportGuard.ApprovedEntry> approved = new List<ImportGuard.ApprovedEntry>();
@@ -59,21 +85,61 @@ namespace Roseu7.ImportGuard
             Repaint();
         }
 
+        // 解析タスクと同じ期間だけ、順序、保存名、長さと更新時刻を持つ。ファイル本体は保持しない。
+        sealed class BatchStamp
+        {
+            public struct Entry
+            {
+                public string Relative, Stored;
+                public (long Length, long Ticks) Body, Sidecar;
+            }
+
+            public readonly int Count;
+            public readonly Entry[] Files;
+
+            BatchStamp(ImportGuard.Batch batch)
+            {
+                Count = batch.Files.Count;
+                Files = new Entry[Math.Min(Count, Inspection.MaxFiles)];
+            }
+
+            static (long, long) Read(string path)
+            {
+                var file = new FileInfo(path);
+                return file.Exists ? (file.Length, file.LastWriteTimeUtc.Ticks) : (-1L, 0L);
+            }
+
+            public static BatchStamp Capture(ImportGuard.Batch batch, BatchStamp before)
+            {
+                var result = before != null && before.Count == batch.Files.Count ? before : new BatchStamp(batch);
+                for (var i = 0; i < result.Files.Length; i++)
+                {
+                    var rel = batch.Files[i];
+                    var stored = batch.StoredNames[rel];
+                    var old = before != null && i < before.Files.Length ? before.Files[i] : default;
+                    var samePath = old.Relative == rel && old.Stored == stored;
+                    var path = batch.StoredPath(rel);
+                    var body = Read(path);
+                    var sidecar = Read(path + ".meta");
+                    if (result == before)
+                    {
+                        if (samePath && body == old.Body && sidecar == old.Sidecar) continue;
+                        // 最初の相違までは比較済み。途中で例外になっても前の記録を書き換えない。
+                        result = new BatchStamp(batch);
+                        Array.Copy(before.Files, result.Files, i);
+                    }
+                    result.Files[i] = new Entry { Relative = rel, Stored = stored, Body = body, Sidecar = sidecar };
+                }
+                return result;
+            }
+        }
+
         void Inspect(ImportGuard.Batch batch, bool again)
         {
             if (batch.Files.Count == 0) return;
-            // 前に出るたびに読み直すので、保留したファイルが変わっていなければ前の結果をそのまま使う
-            string Stamp(string path)
-            {
-                var file = new FileInfo(path);
-                return file.Exists ? $"{file.Length} {file.LastWriteTimeUtc.Ticks}" : "-";
-            }
-            var stamp = batch.Files.Count + "\n" + string.Join("\n", batch.Files.Take(Inspection.MaxFiles).Select(rel =>
-            {
-                var path = batch.StoredPath(rel);
-                return $"{rel}\n{path}\n{Stamp(path)} {Stamp(path + ".meta")}";
-            }));
-            if (inspections.TryGetValue(batch.Dir, out var before))
+            var found = inspections.TryGetValue(batch.Dir, out var before);
+            var stamp = BatchStamp.Capture(batch, before.Stamp);
+            if (found)
             {
                 if (before.Stamp != stamp) scanResults.Remove(batch.Dir);
                 else if (!again && !before.Task.IsFaulted && !before.Task.IsCanceled) return;
@@ -141,12 +207,13 @@ namespace Roseu7.ImportGuard
                 EditorStyles.wordWrappedMiniLabel);
             // MaxHeightだけだと枠が余白まで広がり、「すべて忘れる」が一覧から離れるので、件数ぶんの高さに固定する
             approvedScroll = EditorGUILayout.BeginScrollView(approvedScroll, GUILayout.Height(Mathf.Min(approved.Count * (EditorGUIUtility.singleLineHeight + 4), 160)));
-            foreach (var e in approved.ToList())
+            var width = new[] { GUILayout.Width(60) };
+            foreach (var e in approved)
             {
                 using (new EditorGUILayout.HorizontalScope())
                 {
                     EditorGUILayout.LabelField(new GUIContent($"{e.file}　（{e.package}、{e.added}）", e.hash), EditorStyles.miniLabel);
-                    if (GUILayout.Button("忘れる", EditorStyles.miniButton, GUILayout.Width(60)))
+                    if (GUILayout.Button("忘れる", EditorStyles.miniButton, width))
                     {
                         ImportGuard.ApprovedStore.Remove(e.hash);
                         Reload();
@@ -177,7 +244,7 @@ namespace Roseu7.ImportGuard
             }
 
             if (batch.Broken != null) EditorGUILayout.HelpBox(batch.Broken, MessageType.Error);
-            if (batch.Files.Count > 0)
+            if (!views.TryGetValue(batch, out var view))
             {
                 var summary = Summary(batch.Files);
                 var fresh = batch.Files.Count - batch.KnownReasons.Count;
@@ -185,17 +252,23 @@ namespace Roseu7.ImportGuard
                     summary += fresh > 0
                         ? $"\nうち同じ中身{batch.KnownReasons.Count}件、初めて{fresh}件（初めてのものを中心に確かめてください）"
                         : "\nすべて、プロジェクトにあるものか前に追加したものと同じ中身です";
-                EditorGUILayout.LabelField(summary, EditorStyles.wordWrappedMiniLabel);
+                // どちらの組も元の順序のままにして、初めてのものを先に見せる。
+                var ordered = new List<string>(batch.Files.Count);
+                foreach (var file in batch.Files)
+                    if (!batch.KnownReasons.ContainsKey(file)) ordered.Add(file);
+                if (batch.KnownReasons.Count > 0)
+                    foreach (var file in batch.Files)
+                        if (batch.KnownReasons.ContainsKey(file)) ordered.Add(file);
+                views.Add(batch, view = new BatchView { Summary = summary, Files = ordered });
             }
+            if (batch.Files.Count > 0) EditorGUILayout.LabelField(view.Summary, EditorStyles.wordWrappedMiniLabel);
             if (batch.Failed.Count > 0)
                 EditorGUILayout.HelpBox("保留に失敗した項目があります。\n" + string.Join("\n", batch.Failed), MessageType.Error);
             if (batch.Rejected.Count > 0)
                 EditorGUILayout.HelpBox(string.Join("\n", batch.Rejected.Select(ImportGuard.RejectionText)), MessageType.Warning);
 
             var isExpanded = expanded.Contains(batch.Dir);
-            // 初めてのものを先に並べて、確かめるべきものが折りたたみに隠れないようにする
-            var ordered = batch.Files.OrderBy(f => batch.KnownReasons.ContainsKey(f)).ToList();
-            foreach (var rel in isExpanded ? ordered : ordered.Take(CollapsedFileCount))
+            foreach (var rel in isExpanded ? view.Files : view.Files.Take(CollapsedFileCount))
             {
                 var label = batch.KnownReasons.TryGetValue(rel, out var reason) ? $"{rel}　（{reason}）" : rel;
                 EditorGUILayout.SelectableLabel(label, GUILayout.Height(EditorGUIUtility.singleLineHeight));
@@ -274,21 +347,26 @@ namespace Roseu7.ImportGuard
                 return;
             }
 
-            var attention = result.Attention.ToList();
-            if (attention.Count == 0 && result.Unread.Count > 0)
+            if (!results.TryGetValue(result, out var view))
+            {
+                view = new InspectionView();
+                view.Attention = GroupFindings(result.Attention, "warn");
+                view.OtherKinds = result.Findings.Where(f => !f.Attention).Select(f => f.Hit.kind).Distinct().Count();
+                results.Add(result, view);
+            }
+            if (view.Attention.Count == 0 && result.Unread.Count > 0)
                 EditorGUILayout.HelpBox("読めなかった部分があります。追加する前に下の一覧を確認してください。", MessageType.Warning);
-            else if (attention.Count == 0)
+            else if (view.Attention.Count == 0)
                 EditorGUILayout.LabelField("先に知らせたい処理は見つかりませんでした。見落としもあるので、安全という意味ではありません。", EditorStyles.wordWrappedMiniLabel);
             else
             {
                 EditorGUILayout.LabelField("先に確かめてほしいところ（ふつうのツールでも使うことがあります）", EditorStyles.wordWrappedMiniLabel);
-                DrawFindings(batch, attention, "warn");
+                DrawFindings(batch, view.Attention);
             }
             if (result.Unread.Count > 0 && Foldout(batch, "unread", $"読めなかったところ（{result.Unread.Count}件）"))
                 foreach (var u in result.Unread) EditorGUILayout.LabelField(u, EditorStyles.wordWrappedMiniLabel);
-            var others = result.Findings.Where(f => !f.Attention).ToList();
-            if (others.Count > 0 && Foldout(batch, "others", $"ほかに使っている機能（{others.Select(f => f.Hit.kind).Distinct().Count()}種類）"))
-                DrawFindings(batch, others, "other");
+            if (view.OtherKinds > 0 && Foldout(batch, "others", $"ほかに使っている機能（{view.OtherKinds}種類）"))
+                DrawFindings(batch, view.Others ??= GroupFindings(result.Findings.Where(f => !f.Attention), "other"));
         }
 
         bool Foldout(ImportGuard.Batch batch, string key, string label)
@@ -301,13 +379,21 @@ namespace Roseu7.ImportGuard
             return now;
         }
 
-        void DrawFindings(ImportGuard.Batch batch, List<CodeFinding> findings, string group)
+        static List<FindingGroup> GroupFindings(IEnumerable<CodeFinding> findings, string group) =>
+            findings.GroupBy(f => (Kind: f.Hit.kind, When: f.Hit.kind == CodeKind.Host ? CodeTrigger.Unknown : f.Trigger))
+                .Select(g => new FindingGroup
+                {
+                    Key = group + g.Key, Label = Inspection.Summary(g.Key.Kind, g),
+                    First = g.Take(50).ToArray(), Count = g.Count(),
+                }).ToList();
+
+        void DrawFindings(ImportGuard.Batch batch, List<FindingGroup> groups)
         {
             using var _ = new EditorGUI.IndentLevelScope();
-            foreach (var kind in findings.GroupBy(f => (Kind: f.Hit.kind, When: f.Hit.kind == CodeKind.Host ? CodeTrigger.Unknown : f.Trigger)))
+            foreach (var kind in groups)
             {
-                if (!Foldout(batch, group + kind.Key, Inspection.Summary(kind.Key.Kind, kind))) continue;
-                foreach (var f in kind.Take(50))
+                if (!Foldout(batch, kind.Key, kind.Label)) continue;
+                foreach (var f in kind.First)
                     using (new EditorGUILayout.HorizontalScope())
                     {
                         EditorGUILayout.LabelField(Inspection.Describe(f), EditorStyles.wordWrappedMiniLabel);
@@ -315,7 +401,7 @@ namespace Roseu7.ImportGuard
                         if (f.Hit.line > 0 && GUILayout.Button("開く", EditorStyles.miniButton, GUILayout.Width(40)))
                             InternalEditorUtility.OpenFileAtLineExternal(batch.StoredPath(f.File), f.Hit.line);
                     }
-                if (kind.Count() > 50) EditorGUILayout.LabelField($"ほか{kind.Count() - 50}件", EditorStyles.miniLabel);
+                if (kind.Count > kind.First.Length) EditorGUILayout.LabelField($"ほか{kind.Count - kind.First.Length}件", EditorStyles.miniLabel);
             }
         }
 
@@ -352,22 +438,27 @@ namespace Roseu7.ImportGuard
             GUIUtility.ExitGUI();
         }
 
+        static readonly char[] PathSuffix = { '.', ' ' };
+
         static string Summary(List<string> files)
         {
-            var outside = files.Count(f => !f.StartsWith("Assets/", StringComparison.Ordinal));
-            var inside = files.Where(f => f.StartsWith("Assets/", StringComparison.Ordinal)).ToList();
-            var cs = inside.Count(f => f.TrimEnd('.', ' ').EndsWith(".cs", StringComparison.OrdinalIgnoreCase));
-            var dll = inside.Count(f => f.TrimEnd('.', ' ').EndsWith(".dll", StringComparison.OrdinalIgnoreCase));
-            var winmd = inside.Count(f => f.TrimEnd('.', ' ').EndsWith(".winmd", StringComparison.OrdinalIgnoreCase));
-            var native = inside.Count(f => f.TrimEnd('.', ' ').EndsWith(".dylib", StringComparison.OrdinalIgnoreCase)
-                                           || f.TrimEnd('.', ' ').EndsWith(".so", StringComparison.OrdinalIgnoreCase));
+            int outside = 0, cs = 0, dll = 0, winmd = 0, native = 0, byGuid = 0, settings = 0;
+            foreach (var file in files)
+            {
+                if (!file.StartsWith("Assets/", StringComparison.Ordinal)) { outside++; continue; }
+                var path = file.TrimEnd(PathSuffix);
+                if (path.EndsWith(".cs", StringComparison.OrdinalIgnoreCase)) cs++;
+                else if (path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)) dll++;
+                else if (path.EndsWith(".winmd", StringComparison.OrdinalIgnoreCase)) winmd++;
+                else if (path.EndsWith(".dylib", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".so", StringComparison.OrdinalIgnoreCase)) native++;
+                else if (ImportGuard.IsTarget(file)) settings++;
+                else byGuid++;
+            }
             var parts = new List<string>();
             if (cs > 0) parts.Add($"C#スクリプト{cs}件");
             if (dll > 0) parts.Add($"DLL{dll}件");
             if (winmd > 0) parts.Add($"WinMDファイル{winmd}件");
             if (native > 0) parts.Add($"ネイティブプラグイン{native}件（.dylib / .so）");
-            var byGuid = inside.Count(f => !ImportGuard.IsTarget(f));
-            var settings = inside.Count - cs - dll - winmd - native - byGuid;
             if (settings > 0) parts.Add($"コンパイルの設定ファイル{settings}件");
             if (byGuid > 0) parts.Add($"既存の保留対象とGUIDが一致するファイル{byGuid}件");
             if (outside > 0) parts.Add($"Assetsの外{outside}件（ふつうのパッケージには入っていません）");

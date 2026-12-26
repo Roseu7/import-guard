@@ -48,12 +48,9 @@ namespace Roseu7.ImportGuard
 
         readonly byte[] b;
         readonly FileReport report;
-        readonly List<(uint Rva, uint Size, uint Raw)> sections = new List<(uint, uint, uint)>();
-        readonly int[] rows = new int[64];
-        readonly int[] tableAt = new int[64];
-        readonly int[][] offsets = new int[64][];
-        readonly int[][] widths = new int[64][];
-        readonly int[] rowSize = new int[64];
+        (uint Rva, uint Size, uint Raw)[] sections;
+        int[] rows, tableAt, rowSize;
+        int[][] offsets, widths;
         readonly Dictionary<string, (int Start, int Size)> heaps = new Dictionary<string, (int, int)>();
         bool wideStrings, wideGuids, wideBlobs;
         // 同じ領域を何度も参照できるため、ファイルサイズとは別に累積量を制限する。
@@ -101,7 +98,7 @@ namespace Roseu7.ImportGuard
 
         int FileOffset(uint rva)
         {
-            Spend(sections.Count);
+            Spend(sections.Length);
             foreach (var s in sections)
                 if (rva >= s.Rva && rva - s.Rva < s.Size) return checked((int)(rva - s.Rva + s.Raw));
             throw new InvalidDataException();
@@ -128,9 +125,11 @@ namespace Roseu7.ImportGuard
             var wide = U16(optional) == 0x20B;
             var directories = optional + (wide ? 112 : 96);
             var sectionAt = optional + U16(pe + 20);
-            if (U16(pe + 6) > 1024) throw new InspectionLimitException("PEのセクション数");
-            for (var i = 0; i < U16(pe + 6); i++, sectionAt += 40)
-                sections.Add((U32(sectionAt + 12), Math.Max(U32(sectionAt + 8), U32(sectionAt + 16)), U32(sectionAt + 20)));
+            var count = U16(pe + 6);
+            if (count > 1024) throw new InspectionLimitException("PEのセクション数");
+            sections = new (uint, uint, uint)[count];
+            for (var i = 0; i < sections.Length; i++, sectionAt += 40)
+                sections[i] = (U32(sectionAt + 12), Math.Max(U32(sectionAt + 8), U32(sectionAt + 16)), U32(sectionAt + 20));
             var directoryCount = U32(optional + (wide ? 108 : 92));
             var cli = directoryCount > 14 ? U32(directories + 14 * 8) : 0;
             // C++/CLIは管理コードとネイティブコードが同居するので、どちらも調べる
@@ -189,6 +188,12 @@ namespace Roseu7.ImportGuard
             wideGuids = (b[tables + 6] & 2) != 0;
             wideBlobs = (b[tables + 6] & 4) != 0;
             var valid = BitConverter.ToUInt64(b, tables + 8);
+            // ネイティブDLLはこの表を使わない。マネージドのメタデータを読む場合だけ確保する。
+            rows = new int[64];
+            tableAt = new int[64];
+            offsets = new int[64][];
+            widths = new int[64][];
+            rowSize = new int[64];
             at = tables + 24;
             for (var i = 0; i < 64; i++)
                 if ((valid >> i & 1) != 0) { rows[i] = I32(at); at += 4; }
@@ -243,9 +248,12 @@ namespace Roseu7.ImportGuard
 
         // オフセットはこのDLLの#Strings内でのみ有効。名前の予算は初回のデコード時に消費する。
         readonly Dictionary<int, string> namesByOffset = new Dictionary<int, string>();
+        (int Start, int Size) stringHeap;
         string Text(int table, int row, int column)
         {
-            var (start, size) = heaps["#Strings"];
+            // #Stringsがない場合も、元と同じ最初の参照時に同じ例外を返す。
+            if (stringHeap.Size == 0) stringHeap = heaps["#Strings"];
+            var (start, size) = stringHeap;
             var offset = Cell(table, row, column);
             if (namesByOffset.TryGetValue(offset, out var name)) return name;
             name = Ascii(checked(start + offset), start + size);
@@ -376,6 +384,7 @@ namespace Roseu7.ImportGuard
                 if (table == MethodDef && row > 0 && row < members.Length)
                     members[row].hits.Add(CodeRules.NativeHit(Text(ModuleRef, Cell(28, i, 3), 0), Text(28, i, 2), 0));
             }
+            var scratch = new MethodScratch();
             var broken = 0;
             var budgetReported = false;
             for (var i = 1; i < members.Length; i++)
@@ -390,7 +399,7 @@ namespace Roseu7.ImportGuard
                     budgetReported = true;
                     continue;
                 }
-                try { ReadBody(FileOffset(rva), members[i], calls[i], types); }
+                try { ReadBody(FileOffset(rva), members[i], calls[i], types, scratch); }
                 catch (Exception e) when (e is InvalidDataException || e is IndexOutOfRangeException || e is ArgumentException || e is OverflowException) { broken++; }
                 catch (InspectionLimitException e) { report.Stop(e.Message); }
             }
@@ -459,15 +468,20 @@ namespace Roseu7.ImportGuard
             for (var i = 1; i < members.Length; i++) if (members[i].refs.Count > 0) Keep(i);
             KeepCallers(reaching);
 
-            var links = new List<CodeLink>();
+            var links = new List<CodeLink>(order.Count);
             foreach (var m in order)
-                links.Add(new CodeLink
+            {
+                var link = new CodeLink
                 {
                     type = types[typeOf[m]]?.name ?? "", name = ShortName(methodNames[m]), extension = members[m].attributes.Contains("Extension"),
                     member = members[m].hits.Count > 0 && members[m].trigger != CodeTrigger.OnAdd ? placed[m] : -1,
-                    to = calls[m].Where(at.ContainsKey).Select(c => at[c]).ToList(), refs = members[m].refs.ToList(),
                     trigger = triggers.TryGetValue(members[m], out var trigger) ? trigger : CodeTrigger.Unknown,
-                });
+                };
+                foreach (var c in calls[m])
+                    if (at.TryGetValue(c, out var index)) link.to.Add(index);
+                link.refs.AddRange(members[m].refs);
+                links.Add(link);
+            }
 
             // 継承したメソッドは派生型の名前で、実装は基底型やインターフェースの名前で呼ばれることもある
             var parents = new Dictionary<int, List<int>>();
@@ -476,6 +490,7 @@ namespace Roseu7.ImportGuard
             var named = new Dictionary<(int, string), CodeLink>();
             void Related(int m, int index, Dictionary<int, List<int>> map, bool declared)
             {
+                if (!map.ContainsKey(typeOf[m])) return;
                 var seen = new HashSet<int> { typeOf[m] };
                 var queue = new Queue<int>();
                 queue.Enqueue(typeOf[m]);
@@ -491,7 +506,7 @@ namespace Roseu7.ImportGuard
                         {
                             // 同じ名前のオーバーロードは1つにまとめる
                             if (named.TryGetValue((type, links[index].name), out var link)) { link.to.Add(index); continue; }
-                            link = new CodeLink { type = types[type].name, name = links[index].name, to = new List<int> { index } };
+                            link = new CodeLink { type = types[type].name, name = links[index].name, to = { index } };
                             named.Add((type, link.name), link);
                             links.Add(link);
                         }
@@ -509,11 +524,13 @@ namespace Roseu7.ImportGuard
         }
 
         // スクリプトからは、プロパティやイベント、明示的な実装を元の名前で呼ぶ
+        static readonly string[] Accessors = { "get_", "set_", "add_", "remove_" };
+
         static string ShortName(string name)
         {
             if (name.Length == 0 || name[0] == '.' || name[0] == '<') return name;
             name = name.Substring(name.LastIndexOf('.') + 1);
-            foreach (var prefix in new[] { "get_", "set_", "add_", "remove_" })
+            foreach (var prefix in Accessors)
                 if (name.StartsWith(prefix, StringComparison.Ordinal)) return name.Substring(prefix.Length);
             return name;
         }
@@ -561,6 +578,8 @@ namespace Roseu7.ImportGuard
             var owner = typeOf[declaration];
             var name = Text(MethodDef, declaration, 3);
             var contract = (Cell(TypeDef, owner, 0) & (int)TypeAttributes.Interface) != 0;
+            if (!children.ContainsKey(owner) && !implementations.ContainsKey(declaration))
+                return dispatch[declaration] = new List<int>();
             var targets = new HashSet<int>();
             var explicitTypes = new HashSet<int>();
             if (implementations.TryGetValue(declaration, out var mapped))
@@ -647,26 +666,46 @@ namespace Roseu7.ImportGuard
             return Compressed(ref a) == Compressed(ref bPos);
         }
 
-        void ReadBody(int at, CodeMember member, List<int> calls, CodeType[] types)
+        // 1回のReadManagedの逐次ループだけで共有する。参照先も文字列も結果にはコピーし、
+        // 例外で中断した場合も次の本体の先頭で必ず空にする。
+        sealed class MethodScratch
         {
+            public HashSet<int> Calls = new HashSet<int>();
+            public HashSet<string> Outside = new HashSet<string>();
+            public List<string> Literals = new List<string>();
+
+            public void Reset()
+            {
+                if (Calls.Count > 256) Calls = new HashSet<int>();
+                else Calls.Clear();
+                if (Outside.Count > 256) Outside = new HashSet<string>();
+                else Outside.Clear();
+                if (Literals.Count > 256) Literals = new List<string>();
+                else Literals.Clear();
+            }
+        }
+
+        void ReadBody(int at, CodeMember member, List<int> calls, CodeType[] types, MethodScratch scratch)
+        {
+            scratch.Reset();
+            var seenCalls = scratch.Calls;
+            var outsideCalls = scratch.Outside;
+            var literals = scratch.Literals;
             int size;
             if ((b[at] & 3) == 2) size = b[at++] >> 2;
             else { size = I32(at + 4); at += (b[at + 1] >> 4) * 4; }
             var end = checked(at + size);
             if (end > b.Length) throw new InvalidDataException();
 
-            var seen = new HashSet<int>();
-            var texts = new List<string>();
             var number = -1; // 直前に積んだ小さい整数
-            var numbers = new List<int>(); // 直前の呼び出しのあとに積んだ小さい整数
+            int numberCount = 0, secondNumber = 0; // 呼び出しごとに個数とFileAccessに当たる2つ目だけを使う
             var constant = false; // 直前の呼び出しのあとに、文字列をそのまま積んだか
-            var outside = new HashSet<string>();
-            string argument = null; // 直前の型引数かtypeofの型
+            (string Ns, string Name, int Def) argument = default; // 直前の型引数かtypeofの型
             void Call(int method)
             {
                 Spend();
                 if (method <= 0 || method >= typeOf.Length) throw new InvalidDataException();
-                if (seen.Add(method)) calls.Add(method);
+                if (seenCalls.Add(method)) calls.Add(method);
             }
             void Target(int table, int row, bool dispatchVirtual)
             {
@@ -683,7 +722,7 @@ namespace Roseu7.ImportGuard
                     var owner = typeOf[row];
                     Initialize(owner);
                     if (methodNames[row] == ".ctor")
-                        foreach (var m in implied[owner] ??= ImpliedNames.SelectMany(n => Named(owner, n)).ToArray()) Call(m);
+                        foreach (var m in implied[owner] ??= ImpliedMethods(owner)) Call(m);
                     return;
                 }
                 if (table == Field)
@@ -697,7 +736,7 @@ namespace Roseu7.ImportGuard
                 if (row > 0 && row < quietRefs.Length)
                 {
                     var name = outsideRefs[row] ??= OutsideName(row);
-                    if (name.Length > 0) outside.Add(name);
+                    if (name.Length > 0) outsideCalls.Add(name);
                     if (quietRefs[row]) return;
                 }
                 var (parentTable, parent) = CodedCell(MemberRef, row, 0, "MRP");
@@ -735,14 +774,16 @@ namespace Roseu7.ImportGuard
                 var named = constant && CodeRules.Invokers.Contains(name);
                 if (named)
                 {
-                    var text = CodeRules.NameIn(texts[texts.Count - 1]);
-                    if (text.Length > 0 && text.Length <= 512) outside.Add("\"" + text);
+                    var text = CodeRules.NameIn(literals[literals.Count - 1]);
+                    if (text.Length > 0 && text.Length <= 512) outsideCalls.Add("\"" + text);
                     foreach (var m in ByText(text)) Call(m);
                 }
                 var unity = ns == "UnityEngine" || ns.StartsWith("UnityEditor", StringComparison.Ordinal);
                 var loader = unity && CallGraph.IsLoader(type, name);
                 var maker = unity && CallGraph.Makers.Contains(name);
-                if (loader || maker && argument != null) outside.Add("@" + argument);
+                // 型名の読み取りと上限の消費は命令の位置で行い、外部参照に残るときだけ連結する。
+                if (loader || maker && argument.Name != null)
+                    outsideCalls.Add(argument.Name == null ? "@" : argument.Ns.Length == 0 ? "@" + argument.Name : "@" + argument.Ns + "." + argument.Name);
                 var certificate = name == "ServerCertificateValidationCallback" || name == "ServerCertificateCustomValidationCallback";
                 if (certificate)
                     member.hits.Add(new CodeHit { kind = CodeKind.Network, what = "通信相手の証明書の確認を変える", strong = true });
@@ -752,7 +793,7 @@ namespace Roseu7.ImportGuard
                 var api = CodeRules.Find(ns, type, name);
                 if (api == null) return certificate || reflection || loader || maker || CodeRules.Invokers.Contains(name);
                 // 引数は開き方、読み書きの区別の順。区別が1なら読むだけ
-                if ((type == "FileStream" || type == "File" && name == "Open") && numbers.Count > 1 && numbers[1] == 1) return true;
+                if ((type == "FileStream" || type == "File" && name == "Open") && numberCount > 1 && secondNumber == 1) return true;
                 // SpecialFolderの名前はコンパイルすると番号になる（7と24がスタートアップ）
                 if (name == "GetFolderPath" && (number == 7 || number == 24)) member.hits.Add(new CodeHit { kind = CodeKind.Startup, what = "スタートアップのフォルダ", strong = true });
                 var strong = api.Kind == CodeKind.Credentials;
@@ -769,11 +810,14 @@ namespace Roseu7.ImportGuard
             while (at < end)
             {
                 Spend();
-                if (member.hits.Count > 50000 || numbers.Count > 500000) throw new InspectionLimitException("メソッド内の解析量");
+                if (member.hits.Count > 50000 || numberCount > 500000) throw new InspectionLimitException("メソッド内の解析量");
                 var dispatchVirtual = b[at] == 0x6F || (b[at] == 0xFE && b[at + 1] == 0x07); // callvirt / ldvirtftn
                 var op = b[at] == 0xFE ? TwoByte[b[++at]] : OneByte[b[at]];
-                if (b[at] >= 0x16 && b[at] <= 0x1E) numbers.Add(number = b[at] - 0x16);
-                else if (b[at] == 0x1F) numbers.Add(number = b[at + 1]);
+                if (b[at] >= 0x16 && b[at] <= 0x1F)
+                {
+                    number = b[at] == 0x1F ? b[at + 1] : b[at] - 0x16;
+                    if (++numberCount == 2) secondNumber = number;
+                }
                 at++;
                 switch (op)
                 {
@@ -800,7 +844,7 @@ namespace Roseu7.ImportGuard
                                     text = Encoding.Unicode.GetString(b, start, length - 1);
                                     if (textsByOffset.Count < 65536 && length <= 4096) textsByOffset.Add(offset, text);
                                 }
-                                texts.Add(text);
+                                literals.Add(text);
                                 if (!quietTexts.Contains(offset))
                                 {
                                     var before = member.hits.Count;
@@ -810,7 +854,7 @@ namespace Roseu7.ImportGuard
                             }
                             else report.Stop(new InspectionLimitException("DLLの文字列の総量").Message);
                         }
-                        constant = length > 1 && texts.Count > 0;
+                        constant = length > 1 && literals.Count > 0;
                         at += 4;
                         break;
                     case OperandType.InlineMethod:
@@ -821,13 +865,13 @@ namespace Roseu7.ImportGuard
                         var table = (int)(token >> 24);
                         var row = (int)(token & 0xFFFFFF);
                         Target(table, row, dispatchVirtual);
-                        if (op == OperandType.InlineTok && table <= TypeDef) argument = FullName(TypeName(table, row));
+                        if (op == OperandType.InlineTok && table <= TypeDef) argument = TypeName(table, row);
                         if (op == OperandType.InlineMethod)
                         {
                             constant = false;
-                            numbers.Clear();
+                            numberCount = 0;
                             // typeofは「型を積む → GetTypeFromHandle」の順になる
-                            if (table != MemberRef || Text(MemberRef, row, 1) != "GetTypeFromHandle") argument = null;
+                            if (table != MemberRef || Text(MemberRef, row, 1) != "GetTypeFromHandle") argument = default;
                         }
                         at += 4;
                         break;
@@ -835,20 +879,20 @@ namespace Roseu7.ImportGuard
                 }
             }
             if (at != end) throw new InvalidDataException();
-            member.hits = CodeRules.Finish(member.hits, texts, report);
-            member.refs.AddRange(outside);
+            member.hits = CodeRules.Finish(member.hits, literals, report);
+            member.refs.AddRange(outsideCalls);
         }
 
         static string FullName((string Ns, string Name, int Def) type) => type.Ns.Length == 0 ? type.Name : type.Ns + "." + type.Name;
 
         /// <summary>型引数が1つのジェネリックメソッドの、その型の名前。分からなければnull</summary>
-        string Instantiated(int blob)
+        (string Ns, string Name, int Def) Instantiated(int blob)
         {
             var (at, length) = Blob("#Blob", blob);
-            if (length < 4 || b[at + 1] != 1 || b[at + 2] != 0x12 && b[at + 2] != 0x11) return null;
+            if (length < 4 || b[at + 1] != 1 || b[at + 2] != 0x12 && b[at + 2] != 0x11) return default;
             at += 3;
             var value = Compressed(ref at);
-            return (value & 3) < 2 ? FullName(TypeName(Coded["TDR"].Tables[value & 3], value >> 2)) : null;
+            return (value & 3) < 2 ? TypeName(Coded["TDR"].Tables[value & 3], value >> 2) : default;
         }
 
         // 標準のDLLへの呼び出しは数が多く、保留したファイルにはつながらないので記録しない
@@ -869,10 +913,10 @@ namespace Roseu7.ImportGuard
                 (table, row) = ((value & 3) < 2 ? Coded["TDR"].Tables[value & 3] : 0, value >> 2);
             }
             if (table != TypeRef || row == 0) return "";
-            var name = FullName(TypeName(TypeRef, row));
+            var type = TypeName(TypeRef, row);
             var (scope, owner) = CodedCell(TypeRef, row, 0, "RS");
             for (var depth = 0; scope == TypeRef && depth < 256; depth++) (scope, owner) = CodedCell(TypeRef, owner, 0, "RS");
-            return scope != AssemblyRef || owner == 0 || IsStandard(Text(AssemblyRef, owner, 6)) ? "" : name + ":" + ShortName(Text(MemberRef, memberRef, 1));
+            return scope != AssemblyRef || owner == 0 || IsStandard(Text(AssemblyRef, owner, 6)) ? "" : FullName(type) + ":" + ShortName(Text(MemberRef, memberRef, 1));
         }
 
         static readonly string[] ImpliedNames = CallGraph.Implicit.Concat(new[] { "System.IDisposable.Dispose", "System.Collections.IEnumerable.GetEnumerator" }).ToArray();
@@ -895,6 +939,15 @@ namespace Roseu7.ImportGuard
             if (typesByName.TryGetValue(text.Substring(text.LastIndexOf('.') + 1), out var named) && named.Count <= 5)
                 foreach (var type in named)
                 foreach (var m in Named(type, ".cctor").Concat(Named(type, ".ctor"))) yield return m;
+        }
+
+        int[] ImpliedMethods(int owner)
+        {
+            List<int> result = null;
+            foreach (var name in ImpliedNames)
+                if (methods.TryGetValue((owner, name), out var list))
+                    (result ??= new List<int>()).AddRange(list);
+            return result?.ToArray() ?? Array.Empty<int>();
         }
 
         IEnumerable<int> Named(int type, string name) => methods.TryGetValue((type, name), out var list) ? list : Enumerable.Empty<int>();

@@ -434,30 +434,40 @@ namespace Roseu7.ImportGuard
         static IEnumerable<string> MetaLines(byte[] bytes)
         {
             if (bytes == null) yield break;
-            using var reader = new StreamReader(new MemoryStream(bytes));
+            // 短い.metaでもファイル全体が入る量を確保し、従来のBOM判定と読み込み境界を保つ。
+            using var reader = new StreamReader(new MemoryStream(bytes), Encoding.UTF8, true,
+                Math.Min(1024, Math.Max(128, bytes.Length)));
             string line;
             while ((line = reader.ReadLine()) != null) yield return line;
         }
 
         static string Fingerprint(byte[] asset, byte[] metadata)
         {
-            using var stream = new MemoryStream(asset);
-            return Fingerprint(stream, metadata);
+            using var hash = System.Security.Cryptography.SHA256.Create();
+            hash.TransformBlock(asset, 0, asset.Length, null, 0);
+            return FinishFingerprint(hash, metadata);
         }
 
         static string Fingerprint(Stream asset, byte[] metadata)
         {
-            var meta = string.Join("\n", MetaLines(metadata).Where(l => !l.StartsWith("guid:") && !l.StartsWith("timeCreated:")));
-            using var sha = System.Security.Cryptography.SHA256.Create();
-            // 既存の承認記録と同じ順序（本体、区切りの0、メタデータ）で、本体の複製を作らずに計算する。
+            using var hash = System.Security.Cryptography.SHA256.Create();
             var buffer = new byte[(int)Math.Min(65536, Math.Max(1, asset.Length))];
             int n;
-            while ((n = asset.Read(buffer, 0, buffer.Length)) != 0) sha.TransformBlock(buffer, 0, n, null, 0);
-            buffer[0] = 0;
-            sha.TransformBlock(buffer, 0, 1, null, 0);
+            while ((n = asset.Read(buffer, 0, buffer.Length)) != 0) hash.TransformBlock(buffer, 0, n, null, 0);
+            return FinishFingerprint(hash, metadata);
+        }
+
+        static readonly byte[] Separator = { 0 };
+
+        static string FinishFingerprint(System.Security.Cryptography.SHA256 hash, byte[] metadata)
+        {
+            // 既存の承認記録と同じ順序（本体、区切りの0、メタデータ）で、本体の複製を作らずに計算する。
+            var meta = string.Join("\n", MetaLines(metadata).Where(l => !l.StartsWith("guid:") && !l.StartsWith("timeCreated:")));
             var tail = Encoding.UTF8.GetBytes(meta);
-            sha.TransformFinalBlock(tail, 0, tail.Length);
-            return BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
+            hash.TransformBlock(Separator, 0, 1, null, 0);
+            hash.TransformBlock(tail, 0, tail.Length, null, 0);
+            hash.TransformFinalBlock(Array.Empty<byte>(), 0, 0);
+            return InspectionCache.Hex(hash.Hash);
         }
 
         static bool IsMetaPath(string path) => path.Trim().TrimEnd('.', ' ').EndsWith(".meta", StringComparison.OrdinalIgnoreCase);
@@ -616,13 +626,12 @@ namespace Roseu7.ImportGuard
             {
                 var src = batch.StoredPath(rel);
                 var meta = ReadMeta(src + ".meta");
-                using var reader = new BinaryReader(File.OpenRead(src));
-                var length = reader.BaseStream.Length;
+                using var reader = File.OpenRead(src);
+                var length = reader.Length;
                 remaining -= meta?.Length ?? 0;
                 if (length > remaining) throw new InvalidDataException("追加対象の合計が512MBを超えるため、保留したまま追加を中止しました。");
                 remaining -= length;
-                var asset = reader.ReadBytes((int)length);
-                if (asset.Length != length || reader.BaseStream.Length != length) throw new IOException("読み取り中にファイルの長さが変わりました");
+                var asset = Inspection.ReadExact(reader, (int)length);
                 var dest = RestorePath(meta) ?? NormalizeInProject(rel);
                 if (dest == null || dest.StartsWith("PackageQuarantine/", StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException($"書き込み先がプロジェクトの外か保留先のフォルダの中なので追加を中止しました: {rel}");
@@ -658,6 +667,13 @@ namespace Roseu7.ImportGuard
         public static string Add(Batch batch, List<AddItem> plan)
         {
             // 全件を先に照合し、照合後の差し替えも反映されないよう確認時のバイト列だけを使う。
+            // nullの本体は空ファイルと区別する。Spanに変換する前に元のSequenceEqualと同じ検査を行う。
+            static bool Equal(byte[] first, byte[] second)
+            {
+                if (first == null) throw new ArgumentNullException(nameof(first));
+                if (second == null) throw new ArgumentNullException(nameof(second));
+                return first.AsSpan().SequenceEqual(second);
+            }
             const string changed = "確認中に保留ファイルか追加先が変わったため、追加を中止しました。内容をもう一度確認してください。";
             if (batch.Files.Count != plan.Count) throw new InvalidDataException(changed);
             var index = 0;
@@ -665,8 +681,8 @@ namespace Roseu7.ImportGuard
             {
                 var item = plan[index++];
                 if (item.Rel != now.Rel || item.Dest != now.Dest || item.Overwrite != now.Overwrite ||
-                    item.Same != now.Same || !item.Asset.SequenceEqual(now.Asset) ||
-                    (item.Meta == null) != (now.Meta == null) || (item.Meta != null && !item.Meta.SequenceEqual(now.Meta)))
+                    item.Same != now.Same || !Equal(item.Asset, now.Asset) ||
+                    (item.Meta == null) != (now.Meta == null) || (item.Meta != null && !Equal(item.Meta, now.Meta)))
                     throw new InvalidDataException(changed);
             }
 
@@ -693,7 +709,7 @@ namespace Roseu7.ImportGuard
             {
                 ApprovedStore.Add(plan
                     .Where(i => i.Dest.StartsWith("Assets/", StringComparison.Ordinal))
-                    .Select(i => new ApprovedEntry { hash = Fingerprint(i.Asset, i.Meta), file = i.Dest, package = batch.PackageName, added = DateTime.Now.ToString("yyyy/MM/dd HH:mm") }));
+                    .Select(i => new ApprovedEntry { hash = Fingerprint(i.Asset, i.Meta), file = i.Dest, package = batch.PackageName, added = DateTime.Now.ToString("yyyy/MM/dd HH:mm") }), plan.Count);
             }
             catch (Exception e)
             {
@@ -741,8 +757,9 @@ namespace Roseu7.ImportGuard
                 if (!File.Exists(FilePath)) return new List<ApprovedEntry>();
                 try
                 {
-                    return JsonUtility.FromJson<Store>(File.ReadAllText(FilePath))?.entries?.Where(e => !string.IsNullOrEmpty(e.hash)).ToList()
-                           ?? new List<ApprovedEntry>();
+                    var entries = JsonUtility.FromJson<Store>(File.ReadAllText(FilePath))?.entries ?? new List<ApprovedEntry>();
+                    entries.RemoveAll(e => string.IsNullOrEmpty(e.hash));
+                    return entries;
                 }
                 catch (Exception e)
                 {
@@ -753,11 +770,35 @@ namespace Roseu7.ImportGuard
 
             public static HashSet<string> LoadHashes() => new HashSet<string>(Load().Select(e => e.hash));
 
-            public static void Add(IEnumerable<ApprovedEntry> added)
+            public static void Add(IEnumerable<ApprovedEntry> added) => Add(added, planCount: 0);
+
+            internal static void Add(IEnumerable<ApprovedEntry> added, int planCount)
             {
                 var entries = Load();
-                foreach (var a in added)
-                    if (entries.All(e => e.hash != a.hash)) entries.Add(a);
+                // 公開APIの列挙子は、次の要素を返す前に前の要素を書き換えることがある。
+                // 先にまとめてよいのは、自分で1件ずつ生成する場合と既に配列で渡された場合だけ。
+                const int directLimit = 4;
+                var candidates = planCount > directLimit ? added.ToArray() : added as ApprovedEntry[];
+                // 少数なら、既存の指紋すべてのハッシュ値を計算するより直接の比較が軽い。
+                if (candidates != null && candidates.Length > directLimit && Array.IndexOf(candidates, null) < 0)
+                {
+                    // 履歴全体の索引を作らず、今回の候補だけを記録する。先に出た項目の順と内容を残す。
+                    var pending = new HashSet<string>(candidates.Length);
+                    foreach (var a in candidates) pending.Add(a.hash);
+                    foreach (var e in entries)
+                        if (pending.Remove(e.hash) && pending.Count == 0) break;
+                    foreach (var a in candidates)
+                        if (pending.Remove(a.hash)) entries.Add(a);
+                }
+                else
+                {
+                    foreach (var a in candidates ?? added)
+                    {
+                        var i = 0;
+                        while (i < entries.Count && entries[i].hash != a.hash) i++;
+                        if (i == entries.Count) entries.Add(a);
+                    }
+                }
                 Save(entries);
             }
 
@@ -859,19 +900,20 @@ namespace Roseu7.ImportGuard
             sb.AppendLine($"保留先のフォルダ: {batch.FilesDir}");
             if (batch.Broken != null) sb.AppendLine("記録の問題: " + batch.Broken);
             // 確かめるべき初めてのファイルを先に書き、既知のものは後ろにまとめる。それぞれの中では、すぐ動くエディタ拡張を先に、あとは連番（パッケージの中の順）で並べる
-            var ordered = batch.Files.OrderBy(f => !IsEditorCode(batch, f)).ThenBy(f => batch.StoredNames[f], StringComparer.Ordinal).ToList();
-            var fresh = ordered.Where(f => !batch.KnownReasons.ContainsKey(f)).ToList();
-            var known = ordered.Where(f => batch.KnownReasons.ContainsKey(f)).ToList();
-            string Mark(string rel) => IsEditorCode(batch, rel) ? "【エディタ拡張】" : "";
+            var ordered = batch.Files.Select(f => (File: f, Editor: IsEditorCode(batch, f)))
+                .OrderBy(f => !f.Editor).ThenBy(f => batch.StoredNames[f.File], StringComparer.Ordinal).ToList();
+            var fresh = ordered.Where(f => !batch.KnownReasons.ContainsKey(f.File)).ToList();
+            var known = ordered.Where(f => batch.KnownReasons.ContainsKey(f.File)).ToList();
+            string Mark(bool editor) => editor ? "【エディタ拡張】" : "";
             if (fresh.Count > 0)
             {
                 sb.AppendLine("初めてのファイル（保留先の絶対パス ← 元の場所）:");
-                foreach (var rel in fresh) sb.AppendLine($"- {Mark(rel)}{batch.StoredPath(rel)} ← {rel}");
+                foreach (var (rel, editor) in fresh) sb.AppendLine($"- {Mark(editor)}{batch.StoredPath(rel)} ← {rel}");
             }
             if (known.Count > 0)
             {
                 sb.AppendLine("プロジェクトにあるものか前に追加したものと同じ中身のファイル:");
-                foreach (var rel in known) sb.AppendLine($"- {Mark(rel)}{batch.StoredPath(rel)} ← {rel}（{batch.KnownReasons[rel]}）");
+                foreach (var (rel, editor) in known) sb.AppendLine($"- {Mark(editor)}{batch.StoredPath(rel)} ← {rel}（{batch.KnownReasons[rel]}）");
             }
             if (batch.Failed.Count > 0)
             {

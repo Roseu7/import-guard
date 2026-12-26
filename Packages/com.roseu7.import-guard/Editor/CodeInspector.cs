@@ -208,7 +208,7 @@ namespace Roseu7.ImportGuard
             }
             report.Attempt(() =>
             {
-                if (Is(".cs")) ScriptReader.Read(Decode(bytes), report);
+                if (Is(".cs")) ScriptReader.Read(bytes, report);
                 else if (Is(".dll") || Is(".winmd")) AssemblyReader.Read(bytes, report);
                 else if (Is(".so") || Is(".dylib")) report.unread.Add("ネイティブコードなので中身を読めません");
                 else if (Is(".rsp")) InspectRsp(Decode(bytes), report);
@@ -225,10 +225,48 @@ namespace Roseu7.ImportGuard
             return report;
         }
 
-        static string Decode(byte[] bytes)
+        internal static string Decode(byte[] bytes) => DecodeText(bytes, out _, out _);
+
+        static readonly Encoding TextEncoding = new UTF8Encoding(false);
+
+        internal static string DecodeText(byte[] bytes, out bool ascii, out bool direct)
         {
-            using var reader = new StreamReader(new MemoryStream(bytes), new UTF8Encoding(false), true);
+            var start = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF ? 3 : 0;
+            // 最後の文字が途中で切れている可能性があれば、全体を走査せず従来の読み方に任せる。
+            if (start == bytes.Length || bytes[bytes.Length - 1] < 128)
+            {
+                var high = FirstHighByte(bytes, start);
+                direct = true;
+                ascii = high == bytes.Length;
+                if (ascii) return Encoding.UTF8.GetString(bytes, start, bytes.Length - start);
+                // ASCIIで終わると最後に処理中のバイトが残らない。途中の不正な符号列は
+                // StreamReaderと同じ置換文字になる。UTF-8以外のBOMは下で判定する。
+                // 非ASCII部分が長いときは、GetStringの2回の走査より分割して読む方が速かった。
+                if ((bytes.Length <= 32 * 1024 || high >= bytes.Length - 1024) && bytes[high] >= 0xC2 && bytes[high] <= 0xF4)
+                    return TextEncoding.GetString(bytes, start, bytes.Length - start);
+            }
+            ascii = direct = false;
+            using var reader = new StreamReader(new MemoryStream(bytes), TextEncoding, true);
             return reader.ReadToEnd();
+        }
+
+        // BOMを除き全バイトがASCIIなら、方向制御文字もない。このときは配列長を返す。
+        static int FirstHighByte(byte[] bytes, int start)
+        {
+            while (start < bytes.Length && (start & 7) != 0)
+            {
+                if (bytes[start] >= 128) return start;
+                start++;
+            }
+            var words = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ulong>(bytes.AsSpan(start));
+            foreach (var word in words)
+            {
+                if ((word & 0x8080808080808080UL) != 0) break;
+                start += 8;
+            }
+            for (; start < bytes.Length; start++)
+                if (bytes[start] >= 128) return start;
+            return bytes.Length;
         }
 
         static void InspectRsp(string text, FileReport report)
@@ -296,12 +334,13 @@ namespace Roseu7.ImportGuard
                 var uncertain = incomplete || member.resolved && (report.incomplete || report.standardName);
                 IEnumerable<CodeHit> hits = member.resolved ? member.hits : Hits(member)
                     .GroupBy(h => (h.kind, h.what)).Select(g => g.FirstOrDefault(h => h.strong) ?? g.First());
+                string location = null;
                 foreach (var hit in hits)
                     findings.Add(new CodeFinding
                     {
                         File = file, Hit = hit, Trigger = trigger,
                         Route = string.IsNullOrEmpty(route) ? null : route, // JSONから戻すとnullが空文字になる
-                        Where = string.IsNullOrEmpty(member.type) ? "" : CallGraph.Display(member),
+                        Where = location ??= string.IsNullOrEmpty(member.type) ? "" : CallGraph.Display(member),
                         Attention = hit.strong || (trigger == CodeTrigger.OnAdd || uncertain) && hit.kind <= CodeKind.CodeWrite,
                         Ambiguous = trigger != CodeTrigger.OnAdd && hit.kind <= CodeKind.CodeWrite && graph.Ambiguous.Contains(member),
                     });
@@ -355,7 +394,7 @@ namespace Roseu7.ImportGuard
         public readonly Dictionary<CodeMember, (CodeTrigger Trigger, string Route)> Result = new Dictionary<CodeMember, (CodeTrigger, string)>();
 
         readonly CallGraph graph;
-        readonly List<(FileReport Report, int Start, CodeLink Link)> nodes = new List<(FileReport, int, CodeLink)>();
+        readonly List<(FileReport Report, int Start, CodeLink Link)> nodes;
         readonly ILookup<(string, string), int> exact;
         readonly Dictionary<string, List<int>> byName;
         readonly HashSet<string> types;
@@ -365,17 +404,25 @@ namespace Roseu7.ImportGuard
         public LinkedCalls(List<FileReport> reports, CallGraph graph)
         {
             this.graph = graph;
+            if (reports.Count == 0 || !graph.Reached.Any() && !reports.Any(r => r.links.Any(l => l.trigger != CodeTrigger.Unknown))) return;
+            nodes = new List<(FileReport, int, CodeLink)>(reports.Sum(r => r.links.Count));
             foreach (var report in reports)
             {
                 var start = nodes.Count;
                 foreach (var link in report.links) nodes.Add((report, start, link));
             }
-            var all = Enumerable.Range(0, nodes.Count).ToList();
-            exact = all.ToLookup(i => (nodes[i].Link.type, nodes[i].Link.name));
-            byName = all.GroupBy(i => nodes[i].Link.name).ToDictionary(g => g.Key, g => g.ToList());
-            types = new HashSet<string>(nodes.Select(n => n.Link.type));
-            loadable = all.Where(i => nodes[i].Link.trigger == CodeTrigger.OnEdit && CallGraph.LoadedCalls.Contains(nodes[i].Link.name)).ToList();
-            if (nodes.Count == 0) return;
+            exact = Enumerable.Range(0, nodes.Count).ToLookup(i => (nodes[i].Link.type, nodes[i].Link.name));
+            byName = new Dictionary<string, List<int>>();
+            types = new HashSet<string>();
+            loadable = new List<int>();
+            for (var i = 0; i < nodes.Count; i++)
+            {
+                var link = nodes[i].Link;
+                if (!byName.TryGetValue(link.name, out var matches)) byName[link.name] = matches = new List<int>();
+                matches.Add(i);
+                types.Add(link.type);
+                if (link.trigger == CodeTrigger.OnEdit && CallGraph.LoadedCalls.Contains(link.name)) loadable.Add(i);
+            }
             try { Trace(); }
             catch (InspectionLimitException e)
             {
@@ -385,8 +432,8 @@ namespace Roseu7.ImportGuard
 
         void Trace()
         {
-            var places = nodes.Select(n => new CodeMember { type = n.Link.type, name = n.Link.name }).ToArray();
-            var done = new HashSet<int>();
+            // 経路の表示に使うメンバーは、実際に入口から届いたものだけ作る。
+            var places = new CodeMember[nodes.Count];
             var followed = new HashSet<(string, string)>();
             var followedScripts = new HashSet<(string, string)>();
             var followedDlls = new HashSet<string>();
@@ -400,7 +447,9 @@ namespace Roseu7.ImportGuard
                 void Dll(int i, CodeMember from)
                 {
                     graph.Visit();
-                    if (!done.Add(i)) return;
+                    if (places[i] != null) return;
+                    var link = nodes[i].Link;
+                    places[i] = new CodeMember { type = link.type, name = link.name };
                     graph.Reach(places[i], trigger, from);
                     dlls.Enqueue(i);
                 }
@@ -486,7 +535,12 @@ namespace Roseu7.ImportGuard
             var dot = reference.IndexOf(':');
             var typed = dot > 0;
             if (dot < 0) dot = reference.LastIndexOf('.');
-            if (dot < 0) return graph.Ancestors(from.type).SelectMany(t => exact[(t, reference)]);
+            if (dot < 0)
+            {
+                // 候補がなくても継承の探索量は消費する。
+                var ancestors = graph.Ancestors(from.type);
+                return byName.ContainsKey(reference) ? ancestors.SelectMany(t => exact[(t, reference)]) : None;
+            }
             var left = reference.Substring(0, dot);
             var name = reference.Substring(dot + 1);
             var own = left == "this" || left == "base";
@@ -494,12 +548,15 @@ namespace Roseu7.ImportGuard
             IEnumerable<string> chain = own ? graph.Ancestors(from.type) : local ? graph.Ancestors(graph.TypeKey(from.type, left)) : new[] { Last(left) };
             if (name.Length > 0 && name[0] == '<') return CallGraph.Makers.Contains(name.Substring(1)) ? Creation(chain) : None;
             if (name == ".ctor") return Creation(chain);
-            var found = chain.SelectMany(t => exact[(t, name)]).ToList();
-            if (found.Count > 0 || name == ".cctor" || !byName.ContainsKey(name)) return found;
+            if (!byName.TryGetValue(name, out var sameName)) return None;
+            List<int> found = null;
+            foreach (var type in chain)
+                foreach (var i in exact[(type, name)]) (found ??= new List<int>()).Add(i);
+            if (found != null || name == ".cctor") return found ?? None;
             if (typed)
             {
-                graph.Visit(byName[name].Count);
-                return byName[name].Where(i => nodes[i].Link.extension);
+                graph.Visit(sameName.Count);
+                return sameName.Where(i => nodes[i].Link.extension);
             }
             // Tool.Instance.Run()や、型の分からない値からの呼び出し
             return left.Length == 0 || !char.IsUpper(left[0]) || left.Split('.').Any(types.Contains) ? Any(name) : None;
@@ -555,11 +612,23 @@ namespace Roseu7.ImportGuard
             if ((work -= count) < 0) throw new InspectionLimitException("呼び出し・継承関係の探索量");
         }
 
+        static Dictionary<TKey, List<T>> Index<T, TKey>(IEnumerable<T> values, Func<T, TKey> key)
+        {
+            var index = new Dictionary<TKey, List<T>>();
+            foreach (var value in values)
+            {
+                var k = key(value);
+                if (!index.TryGetValue(k, out var list)) index.Add(k, list = new List<T>(1));
+                list.Add(value);
+            }
+            return index;
+        }
+
         /// <param name="edges">呼び出し先。省くとrefsの名前で照合する</param>
         public CallGraph(IEnumerable<CodeType> allTypes, List<CodeMember> members, Func<CodeMember, IEnumerable<CodeMember>> edges = null,
             IEnumerable<FileReport> reports = null)
         {
-            types = allTypes.GroupBy(t => t.name).ToDictionary(g => g.Key, g => g.ToList());
+            types = Index(allTypes, t => t.name);
             if (reports != null)
                 foreach (var report in reports)
                     if (report.imports?.Count > 0)
@@ -573,8 +642,8 @@ namespace Roseu7.ImportGuard
             // 名前での照合に使う表なので、呼び出し先が分かっているDLLには要らない
             if (edges == null)
             {
-                byName = members.GroupBy(m => m.name).ToDictionary(g => g.Key, g => g.ToList());
-                byType = members.GroupBy(m => (m.type, m.name)).ToDictionary(g => g.Key, g => g.ToList());
+                byName = Index(members, m => m.name);
+                byType = Index(members, m => (m.type, m.name));
             }
             try { Trace(members, edges); }
             catch (InspectionLimitException e) { Stopped = e.Message; }
@@ -596,11 +665,16 @@ namespace Roseu7.ImportGuard
             Func<CodeMember, IEnumerable<CodeMember>> Follow()
             {
                 var followed = new Dictionary<string, HashSet<string>>();
-                return from =>
+                IEnumerable<CodeMember> Next(CodeMember from)
                 {
                     if (!followed.TryGetValue(from.type, out var done)) followed[from.type] = done = new HashSet<string>();
-                    return from.refs.Where(done.Add).SelectMany(r => Resolve(from, r));
-                };
+                    foreach (var reference in from.refs)
+                    {
+                        if (!done.Add(reference)) continue;
+                        foreach (var to in Resolve(from, reference)) yield return to;
+                    }
+                }
+                return Next;
             }
             edges ??= Follow();
             var queue = new Queue<CodeMember>();
@@ -643,18 +717,53 @@ namespace Roseu7.ImportGuard
         public (CodeTrigger, string) Find(CodeMember member)
         {
             if (!reached.TryGetValue(member, out var r)) return (CodeTrigger.Unknown, null);
-            var route = new List<string>();
-            var depth = 0;
+            if (r.From == null && member.type != null && member.name != null) return (r.Trigger, null);
+            if (r.From != null && reached[r.From].From == null)
+            {
+                var end = Visible(member) ? Display(member) : null;
+                var caller = Visible(r.From) ? Display(r.From) : null;
+                return (r.Trigger, end == null || caller == null || end == caller ? null : caller + " → " + end);
+            }
+            // 末端の2件と根元の3件を残す。元の深さと表示上の重複は省略前に判定する。
+            var steps = new CodeMember[6];
+            int count = 0, depth = 0;
             for (var m = member; m != null; m = reached[m].From)
             {
-                if (++depth > 256) { route.Add("…"); break; }
-                if (m.type.StartsWith("<", StringComparison.Ordinal) && m.type != "<Module>") continue; // コンパイラが作った型。作った側のメソッドが経路に出る
-                var text = Display(m);
-                if (route.Count == 0 || route[route.Count - 1] != text) route.Add(text);
+                if (++depth > 256)
+                {
+                    Add(null);
+                    break;
+                }
+                if (!Visible(m)) continue;
+                if (count == 0 || !SameLabel(steps[count - 1], m)) Add(m);
             }
-            route.Reverse();
-            if (route.Count > 6) route = route.Take(3).Concat(new[] { "…" }).Concat(route.Skip(route.Count - 2)).ToList();
-            return (r.Trigger, route.Count > 1 ? string.Join(" → ", route) : null);
+            void Add(CodeMember step)
+            {
+                if (count < steps.Length) steps[count++] = step;
+                else
+                {
+                    steps[2] = null;
+                    steps[3] = steps[4];
+                    steps[4] = steps[5];
+                    steps[5] = step;
+                }
+            }
+            if (count == 0) return (r.Trigger, null);
+            var text = new string[count];
+            for (var i = 0; i < count; i++) text[count - i - 1] = steps[i] == null ? "…" : Display(steps[i]);
+            return (r.Trigger, count > 1 ? string.Join(" → ", text) : null);
+        }
+
+        // コンパイラが作った型では、作った側のメソッドが経路に出る。
+        static bool Visible(CodeMember m) => !m.type.StartsWith("<", StringComparison.Ordinal) || m.type == "<Module>";
+
+        // 表示する型は最後のドットより後だけ。名前が異なってもラムダの表示は元のメソッドと重なる。
+        static bool SameLabel(CodeMember a, CodeMember b)
+        {
+            if (a.name != b.name)
+                return (a.name.StartsWith("<", StringComparison.Ordinal) || b.name.StartsWith("<", StringComparison.Ordinal)) &&
+                    Display(a) == Display(b);
+            return a.type == b.type || a.type.AsSpan(a.type.LastIndexOf('.') + 1).SequenceEqual(b.type.AsSpan(b.type.LastIndexOf('.') + 1));
         }
 
         public static string Display(CodeMember m)
@@ -705,13 +814,22 @@ namespace Roseu7.ImportGuard
         // 継承先で置き換えられたメソッドやインターフェースの実装も、どれが呼ばれるか分からないので含める
         IEnumerable<CodeMember> Own(string type, string name)
         {
-            IEnumerable<string> chain = Chain(type);
-            if (name[0] != '.' && derived.TryGetValue(type, out var d))
-            {
-                Visit(d.Count);
-                chain = chain.Concat(d);
-            }
-            return chain.SelectMany(t => byType.TryGetValue((t, name), out var l) ? l : None);
+            var chain = Chain(type);
+            HashSet<string> children = null;
+            if (name[0] != '.' && derived.TryGetValue(type, out children)) Visit(children.Count);
+            // 型が分かっても宣言のない名前は呼び出せない。直前の探索量の計上は省かない。
+            return byName.ContainsKey(name) ? Matching(chain, children, name) : None;
+        }
+
+        IEnumerable<CodeMember> Matching(HashSet<string> chain, HashSet<string> children, string name)
+        {
+            foreach (var type in chain)
+                if (byType.TryGetValue((type, name), out var list))
+                    foreach (var m in list) yield return m;
+            if (children == null) yield break;
+            foreach (var type in children)
+                if (byType.TryGetValue((type, name), out var list))
+                    foreach (var m in list) yield return m;
         }
 
         // 左側の型が分からない呼び出しは、同じ名前のメソッドすべてに届くとみなす。
@@ -735,7 +853,10 @@ namespace Roseu7.ImportGuard
         {
             "LoadAssetAtPath", "LoadMainAssetAtPath", "LoadAllAssetsAtPath", "LoadAllAssetRepresentationsAtPath", "LoadPrefabContents", "OpenScene", "InstantiatePrefab", "LoadSerializedFileAndForget",
         };
-        public static bool IsLoader(string type, string method) => Loaders.Contains(method) || (type == "Resources" || type == "EditorGUIUtility") && method.StartsWith("Load", StringComparison.Ordinal);
+        public static bool IsLoader(string type, string method) => Loaders.Contains(method) || IsResourceLoad(type, method);
+
+        public static bool IsResourceLoad(string type, string method) =>
+            (type == "Resources" || type == "EditorGUIUtility") && method.StartsWith("Load", StringComparison.Ordinal);
 
         // 自作のスクリプトを含まないアセット。画像やUIの読み込みは起動時にもよく行われる
         static readonly HashSet<string> PlainAssets = new HashSet<string>((
@@ -863,8 +984,13 @@ namespace Roseu7.ImportGuard
         {
             if (traits.TryGetValue(type, out var known)) return known;
             Visit(parts.Count);
-            bool TypeHas(string attribute) => parts.Any(p => p.attributes.Contains(attribute));
-            var result = new Traits { Plain = parts.All(p => p.bases.Count == 0), Load = TypeHas("InitializeOnLoad"), Always = TypeHas("ExecuteInEditMode") || TypeHas("ExecuteAlways") };
+            var result = new Traits { Plain = true };
+            foreach (var part in parts)
+            {
+                if (part.bases.Count != 0) result.Plain = false;
+                if (part.attributes.Contains("InitializeOnLoad")) result.Load = true;
+                if (part.attributes.Contains("ExecuteInEditMode") || part.attributes.Contains("ExecuteAlways")) result.Always = true;
+            }
             if (!result.Plain)
             {
                 var chain = Chain(type);
@@ -883,13 +1009,14 @@ namespace Roseu7.ImportGuard
 
         CodeTrigger EntryTrigger(CodeMember m)
         {
-            bool Has(params string[] names) => m.attributes.Any(names.Contains);
             if (m.attributes.Count > 0)
             {
-                if (Has("InitializeOnLoadMethod", "DidReloadScripts", "ModuleInitializer")) return CodeTrigger.OnAdd;
-                if (Has("InitializeOnEnterPlayMode", "RuntimeInitializeOnLoadMethod")) return CodeTrigger.OnPlay;
-                if (Has("PostProcessBuild", "PostProcessScene")) return CodeTrigger.OnBuild;
-                if (Has("MenuItem", "ContextMenu", "OnOpenAsset", "SettingsProvider", "Shortcut")) return CodeTrigger.OnOperation;
+                var attributes = m.attributes;
+                if (attributes.Contains("InitializeOnLoadMethod") || attributes.Contains("DidReloadScripts") || attributes.Contains("ModuleInitializer")) return CodeTrigger.OnAdd;
+                if (attributes.Contains("InitializeOnEnterPlayMode") || attributes.Contains("RuntimeInitializeOnLoadMethod")) return CodeTrigger.OnPlay;
+                if (attributes.Contains("PostProcessBuild") || attributes.Contains("PostProcessScene")) return CodeTrigger.OnBuild;
+                if (attributes.Contains("MenuItem") || attributes.Contains("ContextMenu") || attributes.Contains("OnOpenAsset") ||
+                    attributes.Contains("SettingsProvider") || attributes.Contains("Shortcut")) return CodeTrigger.OnOperation;
             }
             if (m.type == "<Module>" && m.name == ".cctor") return CodeTrigger.OnAdd;
             if (!types.TryGetValue(m.type, out var parts)) return CodeTrigger.Unknown;
@@ -996,8 +1123,13 @@ namespace Roseu7.ImportGuard
             Add(CodeKind.OpenUrl, "UnityEngine", "Application", "OpenURL");
         }
 
-        public static Api Find(string ns, string type, string member) =>
-            ApiByType.TryGetValue(type, out var list) ? list.FirstOrDefault(a => a.Namespace == ns && a.Matches(member)) : null;
+        public static Api Find(string ns, string type, string member)
+        {
+            if (ApiByType.TryGetValue(type, out var list))
+                foreach (var api in list)
+                    if (api.Namespace == ns && api.Matches(member)) return api;
+            return null;
+        }
 
         // 時間切れは「途中までしか読めませんでした」になる。照合に時間のかかる細工で解析を止められないようにするため
         static Regex Pattern(string pattern) => new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(0.5));
@@ -1114,20 +1246,39 @@ namespace Roseu7.ImportGuard
                 foreach (Match m in Url.Matches(text)) yield return Hit(CodeKind.Host, m.Groups[1].Value, false);
 
             // Type.GetType("System.Diagnostics.Process")のような、文字列経由の呼び出し
-            var comma = text.IndexOf(',');
-            var fullName = comma > 0 ? text.Substring(0, comma) : text;
-            var dot = fullName.LastIndexOf('.');
-            // System.TypeやSystem.Activatorは、保存形式の型名として文字列によく出る
-            if (dot > 0 && dot + 1 < fullName.Length && char.IsUpper(fullName[dot + 1]) && fullName != "System.Type" && fullName != "System.Activator" && ApiByType.TryGetValue(fullName.Substring(dot + 1), out var apis))
+            if (period)
             {
-                var api = apis.FirstOrDefault(a => a.Namespace == fullName.Substring(0, dot) && a.Kind <= CodeKind.NativeCode);
-                if (api != null) yield return Hit(api.Kind, $"{fullName}（名前を文字列で指定）", false);
+                var comma = text.IndexOf(',');
+                var end = comma > 0 ? comma : text.Length;
+                var dot = text.LastIndexOf('.', end - 1, end);
+                // System.TypeやSystem.Activatorは、保存形式の型名として文字列によく出る
+                if (dot > 0 && dot + 1 < end && char.IsUpper(text[dot + 1]))
+                {
+                    var fullName = end == text.Length ? text : text.Substring(0, end);
+                    if (fullName != "System.Type" && fullName != "System.Activator" && ApiByType.TryGetValue(fullName.Substring(dot + 1), out var apis))
+                        foreach (var api in apis)
+                            if (api.Namespace?.Length == dot && string.CompareOrdinal(fullName, 0, api.Namespace, 0, dot) == 0 && api.Kind <= CodeKind.NativeCode)
+                            {
+                                yield return Hit(api.Kind, $"{fullName}（名前を文字列で指定）", false);
+                                break;
+                            }
+                }
             }
 
             if (depth > 2 || text.Length < 16 || period || text.IndexOf(':') >= 0 || !MayBeBase64(text) || !Base64.IsMatch(text)) yield break;
-            text = string.Concat(text.Where(c => !char.IsWhiteSpace(c))).Replace('-', '+').Replace('_', '/');
+            var space = 0;
+            foreach (var c in text) if (char.IsWhiteSpace(c)) space++;
+            if (space != 0)
+                text = string.Create(text.Length - space, text, (dest, src) =>
+                {
+                    var i = 0;
+                    foreach (var c in src) if (!char.IsWhiteSpace(c)) dest[i++] = c;
+                });
+            text = text.Replace('-', '+').Replace('_', '/');
             // いくつかに分けて書かれた片割れは長さが半端なので、読めるところまで戻す
-            text = text.TrimEnd('=').Length % 4 == 0 ? text.TrimEnd('=') : text.Length % 4 == 0 ? text : text.TrimEnd('=').Substring(0, text.TrimEnd('=').Length / 4 * 4);
+            var trimmed = text.TrimEnd('=');
+            if (trimmed.Length % 4 == 0) text = trimmed;
+            else if (text.Length % 4 != 0) text = trimmed.Substring(0, trimmed.Length / 4 * 4);
             byte[] data;
             try { data = Convert.FromBase64String(text); }
             catch (FormatException) { yield break; }
@@ -1155,9 +1306,11 @@ namespace Roseu7.ImportGuard
                 yield break;
             }
             // PowerShellの-EncodedCommandはUTF-16
-            var wide = data.Length >= 8 && data.Length % 2 == 0 && Enumerable.Range(0, data.Length / 2).All(i => data[i * 2 + 1] == 0);
+            var wide = data.Length >= 8 && data.Length % 2 == 0;
+            for (var i = 1; wide && i < data.Length; i += 2) wide = data[i] == 0;
             var text = (wide ? Encoding.Unicode : Encoding.UTF8).GetString(data);
-            if (text.Any(c => c == '\uFFFD' || c == 127 || c < 32 && c != 9 && c != 10 && c != 13)) yield break;
+            foreach (var c in text)
+                if (c == '\uFFFD' || c == 127 || c < 32 && c != 9 && c != 10 && c != 13) yield break;
             foreach (var h in TextHits(text, line, how + "文字: ", depth)) yield return h;
         }
 
@@ -1170,23 +1323,47 @@ namespace Roseu7.ImportGuard
         // 文字列の多い普通のメソッドで照合が時間切れにならない長さまでにする
         static string Join(string separator, List<string> texts)
         {
-            var result = new StringBuilder();
+            var count = 0;
+            var length = 0;
             foreach (var text in texts)
             {
-                if (result.Length + text.Length > 1 << 16) break;
-                result.Append(text).Append(separator);
+                if (length + text.Length > 1 << 16) break;
+                length += text.Length + separator.Length;
+                count++;
             }
-            return result.ToString();
+            return string.Create(length, (texts, count, separator), (dest, state) =>
+            {
+                var at = 0;
+                for (var i = 0; i < state.count; i++)
+                {
+                    var text = state.texts[i];
+                    text.AsSpan().CopyTo(dest.Slice(at));
+                    at += text.Length;
+                    state.separator.AsSpan().CopyTo(dest.Slice(at));
+                    at += state.separator.Length;
+                }
+            });
         }
 
         /// <summary>1つのメソッドの中の組み合わせで意味が決まるものを足し、同じものをまとめる</summary>
         public static List<CodeHit> Finish(List<CodeHit> hits, List<string> texts, FileReport report)
         {
-            if (hits.Count > 0 || texts.Count > 1) report.Collect(hits, Together(hits.ToList(), texts));
+            // 追加の候補がないメソッドでは、検出一覧の複製と列挙子を作らない。
+            if (hits.Count == 0 && texts.Count < 2) return hits;
+            var join = false;
+            if (texts.Count > 1)
+                foreach (var text in texts)
+                    if (text.IndexOf('.') >= 0) { join = true; break; }
+            var combine = join;
+            if (!combine)
+                foreach (var hit in hits)
+                    if (hit.kind == CodeKind.FileWrite || hit.kind == CodeKind.OpenUrl) { combine = true; break; }
+            // 複合判定が必要な場合だけ、追加前の検出一覧を渡す。
+            if (combine) report.Collect(hits, Together(hits.ToList(), texts, join));
             return hits.Count < 2 ? hits : hits.GroupBy(h => (h.kind, h.what, h.unqualifiedType)).Select(g => g.FirstOrDefault(h => h.strong) ?? g.First()).ToList();
         }
 
-        static IEnumerable<CodeHit> Together(List<CodeHit> hits, List<string> texts)
+        static IEnumerable<CodeHit> Together(List<CodeHit> hits, List<string> texts, bool join)
         {
             var write = hits.FirstOrDefault(h => h.kind == CodeKind.FileWrite && h.target != null && CodeFile.IsMatch(h.target)) ??
                 hits.FirstOrDefault(h => h.kind == CodeKind.FileWrite && h.target == null);
@@ -1197,7 +1374,7 @@ namespace Roseu7.ImportGuard
             if (file != null) yield return new CodeHit { kind = CodeKind.Process, what = Shorten(file), line = local.line };
             if (target != null) yield return new CodeHit { kind = CodeKind.CodeWrite, what = Shorten(target), line = write.line };
             // Concat、Join、StringBuilderなどで分けて書かれた接続先は、書かれた順につないでから見る
-            if (texts.Count > 1 && !hits.Any(h => h.kind == CodeKind.SuspiciousHost) && texts.Any(t => t.IndexOf('.') >= 0))
+            if (join && !hits.Any(h => h.kind == CodeKind.SuspiciousHost))
             {
                 Match MatchHost(string text) => (SelectRules(text) & Candidate.Host) != 0 ? SuspiciousHost.Match(text) : Match.Empty;
                 var joined = MatchHost(Join("", texts));

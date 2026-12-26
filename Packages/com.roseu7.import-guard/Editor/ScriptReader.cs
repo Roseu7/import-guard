@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -19,27 +20,43 @@ namespace Roseu7.ImportGuard
         int lexWork = 16000000;
         const int MaxTokens = 600000;
 
+        [Flags]
+        enum Role : byte { Invoker = 1, Loader = 2, Maker = 4, Receiver = 8, ApiType = 16, Keyword = 32 }
+
         struct Token
         {
             /// <summary>i=識別子 s=文字列 c=文字 n=数値 p=記号</summary>
             public char Kind;
-            public string Text;
+            public Role Usage;
             public int Line;
-            public bool Is(string punctuation) => Kind == 'p' && Text[0] == punctuation[0] && Text == punctuation;
+            public string Text;
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            public bool Is(string punctuation) => Kind == 'p' && Text[0] == punctuation[0] &&
+                (punctuation.Length == 1 ? Text.Length == 1 : Text == punctuation);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             public bool IsWord(string word) => Kind == 'i' && Text == word;
         }
 
-        public static void Read(string source, FileReport report)
+        public static void Read(byte[] bytes, FileReport report)
         {
-            foreach (var c in source)
-                if (c >= '\u202A' && c <= '\u202E' || c >= '\u2066' && c <= '\u2069')
-                {
-                    report.unread.Add("画面の見た目と実際の順番を変える特殊な文字が入っています");
-                    break;
-                }
-            var tokens = new List<Token>();
+            var source = CodeInspector.DecodeText(bytes, out var ascii, out var direct);
+            if (!ascii)
+            {
+                foreach (var c in source)
+                    if (c >= '\u202A' && c <= '\u202E' || c >= '\u2066' && c <= '\u2069')
+                    {
+                        report.unread.Add("画面の見た目と実際の順番を変える特殊な文字が入っています");
+                        break;
+                    }
+            }
+            // 長いコメントや無効な分岐では、入力の長さに比べて字句が少ないことがある。
+            // 読み込み時に文字バッファも必要だった場合は、字句配列まで先行確保しない。
+            var tokens = new List<Token>(direct ? Math.Min(8192, source.Length / 8) : 0);
             report.Attempt(() => new ScriptReader().Lex(source, 0, source.Length, 1, tokens, 0));
-            new Parser(Fold(tokens, report), report).Run();
+            // 長いコメントが大半なら、ソース全体でなく残った字句から連結の候補を調べる。
+            var plus = tokens.Count < source.Length / 64 ? tokens.Exists(t => t.Is("+")) : source.IndexOf('+') >= 0;
+            if (plus) Fold(tokens, report);
+            new Parser(tokens, report).Run();
         }
 
         void Lex(string s, int i, int stop, int line, List<Token> tokens, int depth)
@@ -47,7 +64,11 @@ namespace Roseu7.ImportGuard
             // #elseなどの字句は別に集めて最後に足す。途中で止まっても捨てない
             var detached = new List<Token>();
             try { Lex(s, i, stop, line, tokens, detached, depth); }
-            finally { tokens.AddRange(detached.Where(x => !x.Is("{") && !x.Is("}"))); }
+            finally
+            {
+                for (var k = 0; k < detached.Count; k++)
+                    if (!detached[k].Is("{") && !detached[k].Is("}")) tokens.Add(detached[k]);
+            }
         }
 
         void Lex(string s, int i, int stop, int line, List<Token> tokens, List<Token> detached, int depth)
@@ -126,7 +147,7 @@ namespace Roseu7.ImportGuard
                     while (i < stop && (char.IsLetterOrDigit(s[i]) || s[i] == '_' || s[i] == '\\' || s[i] > 127 && IsNamePart(s[i]))) i++;
                     // Process、Proc\u0065ss、@Processは、コンパイラには同じ名前
                     if (s[start] == '@') start++;
-                    var word = s.Substring(start, i - start);
+                    var word = i == start + 1 && s[start] < 128 ? Symbols[s[start]] : s.Substring(start, i - start);
                     if (word.IndexOf('\\') >= 0) word = Unescape(word);
                     foreach (var x in word)
                         if (x > 127) { word = Regex.Replace(word, @"\p{Cf}", ""); break; }
@@ -137,13 +158,13 @@ namespace Roseu7.ImportGuard
                 {
                     var start = i++;
                     while (i < stop && (char.IsLetterOrDigit(s[i]) || s[i] == '_' || s[i] == '.' && i + 1 < stop && char.IsDigit(s[i + 1]))) i++;
-                    Add('n', s.Substring(start, i - start));
+                    Add('n', i == start + 1 && c < 128 ? Symbols[c] : s.Substring(start, i - start));
                     continue;
                 }
                 i++;
                 var next = i < stop ? s[i] : '\0';
-                if (c == '=' && (next == '>' || next == '=')) { Add('p', "=" + next); i++; }
-                else if ((c == '<' || c == '>' || c == '!') && next == '=') { Add('p', c + "="); i++; }
+                if (c == '=' && (next == '>' || next == '=')) { Add('p', next == '>' ? "=>" : "=="); i++; }
+                else if ((c == '<' || c == '>' || c == '!') && next == '=') { Add('p', c == '<' ? "<=" : c == '>' ? ">=" : "!="); i++; }
                 // global::System、process?.Start()、process!.Start()は、どれも「.」でつながっているのと同じ
                 else if (c == ':' && next == ':') { Add('p', "."); i++; }
                 else if (c == '?' && next == '.' && !(i + 1 < stop && char.IsDigit(s[i + 1]))) { Add('p', "."); i++; }
@@ -169,8 +190,11 @@ namespace Roseu7.ImportGuard
             var text = line.Substring(line.IndexOf(directive, StringComparison.Ordinal) + directive.Length);
             var comment = text.IndexOf("//", StringComparison.Ordinal);
             if (comment >= 0) text = text.Substring(0, comment);
-            text = text.Trim();
-            while (text.Length > 1 && text[0] == '(' && text[text.Length - 1] == ')') text = text.Substring(1, text.Length - 2).Trim();
+            // 括弧を1組外すたびに残りの文字列を複製すると、深さの2乗に比例してメモリを使う。
+            var condition = text.AsSpan().Trim();
+            while (condition.Length > 1 && condition[0] == '(' && condition[condition.Length - 1] == ')')
+                condition = condition.Slice(1, condition.Length - 2).Trim();
+            text = condition.ToString();
             return text == "false" || text == "!true" ? false : text == "true" || text == "!false" ? true : (bool?)null;
         }
 
@@ -212,8 +236,18 @@ namespace Roseu7.ImportGuard
         int ReadString(string s, int i, int stop, bool verbatim, bool interpolated, ref int line, List<Token> tokens, int depth)
         {
             if (depth > MaxDepth) throw new InspectionLimitException("入れ子の深さ");
+            if (!interpolated && !verbatim)
+            {
+                var end = i;
+                while (end < stop && s[end] != '"' && s[end] != '\\' && !IsNewLine(s[end])) end++;
+                if (end == stop || s[end] != '\\')
+                {
+                    tokens.Add(new Token { Kind = 's', Text = s.Substring(i, end - i), Line = line });
+                    return end < stop && s[end] == '"' ? end + 1 : end;
+                }
+            }
             var text = new StringBuilder();
-            var holes = new List<Token>();
+            List<Token> holes = null;
             var startLine = line;
             while (i < stop)
             {
@@ -233,7 +267,7 @@ namespace Roseu7.ImportGuard
                     var start = i + 1;
                     var holeLine = line;
                     i = SkipHole(s, start, stop, ref line, depth + 1);
-                    Lex(s, start, i, holeLine, holes, depth + 1);
+                    Lex(s, start, i, holeLine, holes ??= new List<Token>(), depth + 1);
                     i++;
                 }
                 else
@@ -245,7 +279,7 @@ namespace Roseu7.ImportGuard
                 }
             }
             tokens.Add(new Token { Kind = 's', Text = verbatim ? text.ToString() : Unescape(text.ToString()), Line = startLine });
-            if (holes.Count > 0)
+            if (holes?.Count > 0)
             {
                 tokens.Add(new Token { Kind = 'p', Text = ",", Line = startLine });
                 tokens.AddRange(holes);
@@ -279,7 +313,7 @@ namespace Roseu7.ImportGuard
         }, RegexOptions.Singleline);
 
         // "power" + "shell"のように分けた文字列を1つに戻す。定数の名前を挟んでいてもたどる
-        static List<Token> Fold(List<Token> tokens, FileReport report)
+        static void Fold(List<Token> tokens, FileReport report)
         {
             var constants = new Dictionary<(int, string), string>();
             var parents = new Dictionary<int, int>();
@@ -309,13 +343,19 @@ namespace Roseu7.ImportGuard
                 }
                 return null;
             }
-            var result = new List<Token>(tokens.Count);
+            // 畳んだ後の字句数は増えない。まだ読んでいない字句を上書きせず、元のリストに詰める。
+            var written = 0;
             var remaining = 8 * 1024 * 1024;
             for (var i = 0; i < tokens.Count; i++)
             {
                 Enter(i);
                 var first = remaining > 0 && i + 2 < tokens.Count && tokens[i + 1].Is("+") ? Value(i) : null;
-                if (first == null || Value(i + 2) == null) { result.Add(tokens[i]); continue; }
+                if (first == null || Value(i + 2) == null)
+                {
+                    if (written != i) tokens[written] = tokens[i];
+                    written++;
+                    continue;
+                }
                 remaining -= first.Length;
                 var text = new StringBuilder(first);
                 var line = tokens[i].Line;
@@ -326,10 +366,10 @@ namespace Roseu7.ImportGuard
                     text.Append(next);
                     i += 2;
                 }
-                result.Add(new Token { Kind = 's', Text = text.ToString(), Line = line });
+                tokens[written++] = new Token { Kind = 's', Text = text.ToString(), Line = line };
             }
             if (remaining <= 0) report.Stop(new InspectionLimitException("定数の展開量").Message);
-            return result;
+            tokens.RemoveRange(written, tokens.Count - written);
         }
 
         sealed class Parser
@@ -342,8 +382,8 @@ namespace Roseu7.ImportGuard
 
             readonly List<Token> t;
             readonly FileReport report;
-            readonly int[] closing;
-            readonly int[] opening;
+            // 開き括弧には正の閉じ位置、閉じ括弧には開き位置のビット反転を入れる。0は未対応。
+            readonly int[] pairs;
             readonly HashSet<string> opened = new HashSet<string>();
             readonly HashSet<string> staticTypes = new HashSet<string>();
             readonly Dictionary<string, string> aliases = new Dictionary<string, string>();
@@ -368,22 +408,36 @@ namespace Roseu7.ImportGuard
                 blocks = new int[t.Count];
                 owner = new CodeMember[t.Count];
                 this.report = report;
-                closing = new int[t.Count];
-                opening = Enumerable.Repeat(-1, t.Count).ToArray();
+                pairs = new int[t.Count];
                 var open = new Stack<int>();
                 for (var i = 0; i < t.Count; i++)
                 {
-                    closing[i] = t.Count;
-                    if (t[i].Is("{") || t[i].Is("(") || t[i].Is("[")) open.Push(i);
-                    else if (t[i].Is("}") || t[i].Is(")") || t[i].Is("]"))
+                    var token = t[i];
+                    if (token.Kind == 'i')
                     {
-                        var expected = t[i].Is("}") ? "{" : t[i].Is(")") ? "(" : "[";
+                        if (Roles.TryGetValue(token.Text, out token.Usage)) t[i] = token;
+                        continue;
+                    }
+                    if (token.Kind != 'p' || token.Text.Length != 1) continue;
+                    var c = token.Text[0];
+                    if (c == '{' || c == '(' || c == '[') open.Push(i);
+                    else if (c == '}' || c == ')' || c == ']')
+                    {
+                        var expected = c == '}' ? '{' : c == ')' ? '(' : '[';
                         // 数の合わない小さい括弧は、外側の波括弧を閉じるところで捨てる
-                        while (open.Count > 0 && !t[open.Peek()].Is(expected) && expected == "{") open.Pop();
-                        if (open.Count > 0 && t[open.Peek()].Is(expected)) { opening[i] = open.Pop(); closing[opening[i]] = i; }
+                        while (open.Count > 0 && expected == '{' && t[open.Peek()].Text[0] != expected) open.Pop();
+                        if (open.Count > 0 && t[open.Peek()].Text[0] == expected)
+                        {
+                            var at = open.Pop();
+                            pairs[i] = ~at;
+                            pairs[at] = i;
+                        }
                     }
                 }
             }
+
+            int Opening(int i) => pairs[i] < 0 ? ~pairs[i] : -1;
+            int Closing(int i) => pairs[i] > 0 ? pairs[i] : t.Count;
 
             const int StageWork = 24000000;
             int work;
@@ -395,13 +449,14 @@ namespace Roseu7.ImportGuard
                 report.Attempt(action);
             }
 
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             Token At(int i)
             {
                 if (--work < 0) throw new InspectionLimitException("構文の照合量");
                 return i >= 0 && i < t.Count ? t[i] : new Token { Kind = 'e', Text = "" };
             }
 
-            int Close(int i, int end) => Math.Min(closing[i], end);
+            int Close(int i, int end) => Math.Min(Closing(i), end);
 
             public void Run()
             {
@@ -461,8 +516,9 @@ namespace Roseu7.ImportGuard
                     if (!seen.TryGetValue(member, out var found)) seen[member] = found = (new List<string>(), new HashSet<string>());
                     if (t[i].Kind == 's')
                     {
-                        found.Texts.Add(t[i].Text);
-                        report.Collect(member.hits, CodeRules.TextHits(t[i].Text, t[i].Line));
+                        var text = t[i].Text;
+                        found.Texts.Add(text);
+                        report.Collect(member.hits, CodeRules.TextHits(text, t[i].Line));
                     }
                     else if (t[i].Kind == 'i')
                     {
@@ -482,7 +538,7 @@ namespace Roseu7.ImportGuard
                         }
                         var unknownNew = uncertain.Contains(member);
                         Identifier(i, member, unknownNew, found.Refs);
-                        Reference(i, found.Refs, unknownNew);
+                        if ((t[i].Usage & Role.Keyword) == 0) Reference(i, found.Refs, unknownNew);
                     }
                     else return Sequence(i, member);
                     return i;
@@ -521,12 +577,16 @@ namespace Roseu7.ImportGuard
                 }
             }
 
+            int DottedEnd(int i)
+            {
+                while (At(i).Kind == 'i' && At(i + 1).Is(".") && At(i + 2).Kind == 'i') i += 2;
+                return At(i).Kind == 'i' ? i + 1 : i;
+            }
+
             string Dotted(int i, out int end)
             {
-                var start = i;
-                while (At(i).Kind == 'i' && At(i + 1).Is(".") && At(i + 2).Kind == 'i') i += 2;
-                end = At(i).Kind == 'i' ? i + 1 : i;
-                return string.Join(".", Enumerable.Range(start, end - start).Where(k => t[k].Kind == 'i').Select(k => t[k].Text));
+                end = DottedEnd(i);
+                return end == i ? "" : QualifiedName(i, end - 1);
             }
 
             bool IsShortNew(int i)
@@ -564,7 +624,7 @@ namespace Roseu7.ImportGuard
                 if (!At(i - 1).Is("=")) return -1;
                 var at = i - 2;
                 while (At(at).Is("?")) at--;
-                if (At(at).Is("}")) at = opening[at] - 1; // { get; } = new()
+                if (At(at).Is("}")) at = Opening(at) - 1; // { get; } = new()
                 if (At(at).Kind != 'i' || At(at - 1).Is(".") && !At(at - 2).IsWord("this")) return -1;
                 var slot = Slot(at);
                 return variables.ContainsKey(slot) ? slot : -1;
@@ -573,7 +633,7 @@ namespace Roseu7.ImportGuard
             // 「型 名前」と「var 名前 = new 型(」の形から、変数やプロパティの型を覚える
             void Variable(int i)
             {
-                if (t[i].Kind != 'i' || Keywords.Contains(t[i].Text)) return;
+                if (t[i].Kind != 'i' || (t[i].Usage & Role.Keyword) != 0) return;
                 var after = At(i + 1);
                 var declaration = declarations.TryGetValue(i, out var member);
                 if (!declaration && !after.Is("=") && !after.Is(";") && !after.Is(",") && !after.Is(")") && !after.Is("{") && !after.Is("=>") && !after.Is("&") && !after.IsWord("in")) return;
@@ -590,12 +650,12 @@ namespace Roseu7.ImportGuard
                         type = LastPart(Dotted(i + 3, out var end));
                         if (IsList(type) && At(end).Is("<"))
                         {
-                            Dotted(end + 1, out var argument);
+                            var argument = DottedEnd(end + 1);
                             if (At(argument).Is(">")) { element = true; apiAt = argument - 1; }
                         }
                     }
                 }
-                else if (before.Kind == 'i' && (!Keywords.Contains(before.Text) || BuiltIn.Contains(before.Text)))
+                else if (before.Kind == 'i' && ((before.Usage & Role.Keyword) == 0 || BuiltIn.Contains(before.Text)))
                 {
                     type = before.Text;
                     apiAt = last;
@@ -678,13 +738,13 @@ namespace Roseu7.ImportGuard
             int ValueType(int i)
             {
                 for (var k = i; k < i + 200 && At(k).Kind != 'e' && !At(k).Is(";"); k++)
-                    if (At(k).IsWord("as")) { Dotted(k + 1, out var asEnd); return asEnd - 1; }
-                if (At(i).Is("(")) return closing[i] - 1; // キャスト
+                    if (At(k).IsWord("as")) return DottedEnd(k + 1) - 1;
+                if (At(i).Is("(")) return Closing(i) - 1; // キャスト
                 var isNew = At(i).IsWord("new");
-                Dotted(isNew ? i + 1 : i, out var end);
+                var end = DottedEnd(isNew ? i + 1 : i);
                 if (!isNew && At(end).Is("<"))
                 {
-                    Dotted(end + 1, out var argument); // Make<Process>()
+                    var argument = DottedEnd(end + 1); // Make<Process>()
                     if (At(argument).Is(">") && At(argument + 1).Is("(")) return argument - 1;
                 }
                 // Process.GetCurrentProcess()のように、型が持つメソッドで得た値は、その型とみなす
@@ -694,18 +754,18 @@ namespace Roseu7.ImportGuard
             /// <summary>「.」の左側の値が持つ、調べる対象のAPI</summary>
             IEnumerable<(string Type, CodeRules.Api Api)> ReceiverApis(int i)
             {
-                if (At(i).Is("]")) return VariableApis(Slot(opening[i] - 1));
+                if (At(i).Is("]")) return VariableApis(Slot(Opening(i) - 1));
                 if (At(i).Kind == 'i')
                 {
                     var slot = Slot(i);
                     return elementSlots.Contains(slot) ? Enumerable.Empty<(string, CodeRules.Api)>() : VariableApis(slot);
                 }
-                if (!At(i).Is(")") || opening[i] < 0) return Enumerable.Empty<(string, CodeRules.Api)>();
-                var open = opening[i];
+                if (!At(i).Is(")") || Opening(i) < 0) return Enumerable.Empty<(string, CodeRules.Api)>();
+                var open = Opening(i);
                 if (At(open - 1).Kind == 'i' && IsNew(open - 1)) return Apis(open - 1);
-                if (At(open - 1).Kind == 'i' && !Keywords.Contains(t[open - 1].Text)) return At(open - 2).Is(".") ? Apis(open - 3) : Enumerable.Empty<(string, CodeRules.Api)>();
+                if (At(open - 1).Kind == 'i' && (t[open - 1].Usage & Role.Keyword) == 0) return At(open - 2).Is(".") ? Apis(open - 3) : Enumerable.Empty<(string, CodeRules.Api)>();
                 if (At(open - 1).Is(">")) return Apis(open - 2);
-                if (At(open + 1).Is("(")) return Apis(closing[open + 1] - 1);
+                if (At(open + 1).Is("(")) return Apis(Closing(open + 1) - 1);
                 return At(NameStart(i - 1) - 1).IsWord("as") ? Apis(i - 1) : Enumerable.Empty<(string, CodeRules.Api)>();
             }
 
@@ -723,6 +783,7 @@ namespace Roseu7.ImportGuard
             void Scope(int i, int end, CodeType type, int depth, string ns = "")
             {
                 if (depth > MaxDepth) throw new InspectionLimitException("入れ子の深さ");
+                var typeName = type == null ? "" : LastPart(type.name);
                 while (i < end)
                 {
                     if (t[i].Is(";") || t[i].Is("}")) { i++; continue; }
@@ -774,18 +835,29 @@ namespace Roseu7.ImportGuard
                     var member = new CodeMember { type = type.name, attributes = attributes };
                     var body = i;
                     i = MemberEnd(i, end);
-                    member.name = MemberName(head, i, LastPart(type.name));
+                    member.name = MemberName(head, i, typeName);
                     for (var k = head; k < body; k++)
                     {
                         if (t[k].Is("(")) { if (k > head) declarations[k - 1] = member; break; }
                         if (k == body - 1 && t[k].Kind == 'i') declarations[k] = member;
                     }
-                    member.extension = Enumerable.Range(head, i - head).Any(k => t[k].Is("(") && At(k + 1).IsWord("this"));
+                    // 閉じない属性で宣言の先頭が範囲を越えたときは、従来どおり未読にする。
+                    if (head > i) throw new ArgumentOutOfRangeException(nameof(head));
+                    for (var k = head; k < i; k++)
+                    {
+                        if (!t[k].Is("(") || !At(k + 1).IsWord("this")) continue;
+                        member.extension = true;
+                        break;
+                    }
                     report.members.Add(member);
                     var bodyEnd = body < end && t[body].Is("{") ? Close(body, end) + 1 : end;
                     if (bodyEnd >= i || !t[bodyEnd].Is("=")) { ranges.Add((start, i, member)); continue; }
                     // 「{ get; } = 値;」の値は、プロパティを読むときではなく、フィールドの初期値と同じときに動く
-                    var initial = new CodeMember { type = type.name, name = Enumerable.Range(head, body - head).Any(k => t[k].IsWord("static")) ? ".cctor" : ".ctor" };
+                    if (head > body) throw new ArgumentOutOfRangeException(nameof(head));
+                    var initializer = ".ctor";
+                    for (var k = head; k < body; k++)
+                        if (t[k].IsWord("static")) { initializer = ".cctor"; break; }
+                    var initial = new CodeMember { type = type.name, name = initializer };
                     report.members.Add(initial);
                     ranges.Add((start, bodyEnd, member));
                     ranges.Add((bodyEnd, i, initial));
@@ -892,7 +964,6 @@ namespace Roseu7.ImportGuard
             void Reference(int i, HashSet<string> refs, bool unknownNew)
             {
                 var name = t[i].Text;
-                if (Keywords.Contains(name)) return;
                 var after = At(i + 1);
                 if (after.Is(")") && IsTypeOf(i))
                 {
@@ -996,16 +1067,37 @@ namespace Roseu7.ImportGuard
                 }
             }
 
-            static readonly HashSet<string> ReceiverNames = new HashSet<string>(CodeRules.ApiByType.Values
-                .SelectMany(list => list).Where(a => a.Members != null).SelectMany(a => a.Members));
+            // 同じ名前が複数の役割を持つことがある。書かれたファイルの別名やusingは含めない。
+            static readonly Dictionary<string, Role> Roles = IndexRoles();
+
+            static Dictionary<string, Role> IndexRoles()
+            {
+                var roles = new Dictionary<string, Role>();
+                void Register(IEnumerable<string> names, Role role)
+                {
+                    foreach (var name in names)
+                    {
+                        roles.TryGetValue(name, out var current);
+                        roles[name] = current | role;
+                    }
+                }
+                Register(CodeRules.Invokers, Role.Invoker);
+                Register(CallGraph.Loaders, Role.Loader);
+                Register(CallGraph.Makers, Role.Maker);
+                Register(CodeRules.ApiByType.Values.SelectMany(list => list)
+                    .Where(a => a.Members != null).SelectMany(a => a.Members), Role.Receiver);
+                Register(CodeRules.ApiByType.Keys, Role.ApiType);
+                Register(Keywords, Role.Keyword);
+                return roles;
+            }
 
             void Deferred(int i, CodeMember member)
             {
                 var at = i - 2;
                 var element = At(at).Is("]");
-                if (element) at = opening[at] - 1;
+                if (element) at = Opening(at) - 1;
                 var call = At(at).Is(")");
-                if (call) at = opening[at] - 1;
+                if (call) at = Opening(at) - 1;
                 if (At(at).Kind != 'i' || IsNew(at)) return;
                 var slot = Slot(at);
                 if (!sources.TryGetValue(slot, out var src))
@@ -1025,11 +1117,8 @@ namespace Roseu7.ImportGuard
             }
 
             // アセットを読み込んだり値を作ったりすると、その型のOnEnableなどがその場で動く
-            void Loads(int i, HashSet<string> refs)
+            void Loads(int i, HashSet<string> refs, bool loader)
             {
-                var name = t[i].Text;
-                var loader = CallGraph.IsLoader(At(i - 1).Is(".") ? At(i - 2).Text : "", name);
-                if (!loader && !CallGraph.Makers.Contains(name)) return;
                 var type = "";
                 var open = i + 1;
                 if (At(open).Is("<"))
@@ -1052,7 +1141,7 @@ namespace Roseu7.ImportGuard
             {
                 var type = "";
                 var close = Close(i + 1, t.Count);
-                if (At(i - 1).Is(".") && At(i - 2).Is(")") && opening[i - 2] > 0 && At(opening[i - 2] - 1).IsWord("typeof")) type = Resolve(At(i - 3).Text);
+                if (At(i - 1).Is(".") && At(i - 2).Is(")") && Opening(i - 2) > 0 && At(Opening(i - 2) - 1).IsWord("typeof")) type = Resolve(At(i - 3).Text);
                 for (var k = i + 2; k < close; k++)
                 {
                     if (At(k).IsWord("typeof") && At(k + 1).Is("(") && t[i].Text == "CreateDelegate") { type = Resolve(At(Close(k + 1, close) - 1).Text); k = Close(k + 1, close); continue; }
@@ -1077,8 +1166,13 @@ namespace Roseu7.ImportGuard
                 }
                 if (name == "ServerCertificateValidationCallback" || name == "ServerCertificateCustomValidationCallback")
                     member.hits.Add(new CodeHit { kind = CodeKind.Network, what = "通信相手の証明書の確認を変える", line = line, strong = true });
-                if (CodeRules.Invokers.Contains(name) && At(i + 1).Is("(")) Named(i, refs);
-                Loads(i, refs);
+                var role = t[i].Usage;
+                if ((role & Role.Invoker) != 0 && At(i + 1).Is("(")) Named(i, refs);
+                // Atは参照するたびに構文の照合量を消費する。名前の分類で短絡する前に、
+                // この位置で従来どおり直前の記号と、必要な場合はその前の型名まで照合する。
+                var receiver = At(i - 1).Is(".") ? At(i - 2).Text : "";
+                var loader = (role & Role.Loader) != 0 || CallGraph.IsResourceLoad(receiver, name);
+                if (loader || (role & Role.Maker) != 0) Loads(i, refs, loader);
                 if (name == "Combine" && At(i + 1).Is("("))
                 {
                     // 分けて書いたパスをつないでから見る
@@ -1098,7 +1192,7 @@ namespace Roseu7.ImportGuard
                         if (api != null) Report(api, s.Substring(dot + 1), name, i, member);
                     }
 
-                if (afterDot && ReceiverNames.Contains(name))
+                if (afterDot && (role & Role.Receiver) != 0)
                 {
                     var before = member.hits.Count;
                     foreach (var (type, api) in ReceiverApis(i - 2))
@@ -1107,7 +1201,7 @@ namespace Roseu7.ImportGuard
                             Report(api, type, name, i, member, At(i - 2).Kind == 'i' && !qualifiedApis.Contains(Slot(i - 2)));
                     if (member.hits.Count == before) Deferred(i, member);
                 }
-                if (!CodeRules.ApiByType.ContainsKey(name) && !aliases.ContainsKey(name)) return;
+                if ((role & Role.ApiType) == 0 && (aliases.Count == 0 || !aliases.ContainsKey(name))) return;
                 foreach (var (type, api) in Apis(i))
                 {
                     // typeofで得た型は、別の行でも値を作るのに使える
