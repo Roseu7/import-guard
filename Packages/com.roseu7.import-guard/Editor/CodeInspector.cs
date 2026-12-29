@@ -180,7 +180,7 @@ namespace Roseu7.ImportGuard
     public static class CodeInspector
     {
         // 規則や結果の形を変えたら上げる。保存済みの古い結果を使い回さないようにするため
-        public const int Version = 11;
+        public const int Version = 12;
         internal const int MaxBytes = 128 * 1024 * 1024;
         // 字句に分けると元の100倍ほどのメモリを使うので、並列で読んでもUnityごと落ちない大きさまでにする
         internal const int MaxTextBytes = 4 * 1024 * 1024;
@@ -271,10 +271,20 @@ namespace Roseu7.ImportGuard
 
         static void InspectRsp(string text, FileReport report)
         {
-            foreach (Match m in CodeRules.CompilerOption.Matches(text))
+            for (var m = CodeRules.CompilerOption.Match(text); m.Success; m = m.NextMatch())
             {
-                var path = m.Groups[2].Success ? m.Groups[2].Value : m.Groups[3].Value;
-                report.Add(new CodeHit { kind = CodeKind.CompilerSettings, what = $"コンパイラに{path}を渡す", strong = m.Groups[1].Value.StartsWith("a", StringComparison.OrdinalIgnoreCase) }, CodeTrigger.OnAdd);
+                var option = m.Groups["option"].Value.ToLowerInvariant();
+                if (option.Length == 0) continue;
+                var value = m.Groups["value"].Value;
+                var what = option switch
+                {
+                    "@" => $"別の応答ファイルを読み込む（{value}）",
+                    "unsafe" or "unsafe+" => "unsafeコードを許可する",
+                    "unsafe-" => "unsafeコードを禁止する",
+                    "define" or "d" => $"条件付きコンパイルのシンボルを定義する（{value}）",
+                    _ => $"コンパイラに{value}を渡す",
+                };
+                report.Add(new CodeHit { kind = CodeKind.CompilerSettings, what = what, strong = option is "@" or "a" or "analyzer" }, CodeTrigger.OnAdd);
             }
         }
 
@@ -351,36 +361,36 @@ namespace Roseu7.ImportGuard
         public static string KindText(CodeKind kind) => kind switch
         {
             CodeKind.Hidden => "隠したプログラムやデータ",
-            CodeKind.Guard => "Import Guardの記録や保留先に触る",
-            CodeKind.Credentials => "ログイン情報などの置き場所に触る",
-            CodeKind.SuspiciousHost => "情報の送信や一時的な配布によく使われる接続先",
-            CodeKind.Startup => "パソコンの起動時に動くよう登録",
-            CodeKind.DynamicCode => "別のプログラムをその場で読み込む・作る",
-            CodeKind.Process => "ほかのプログラムを起動",
-            CodeKind.Network => "インターネット通信",
-            CodeKind.Install => "ほかのパッケージを入れる",
-            CodeKind.CompilerSettings => "コンパイルの設定を変える",
+            CodeKind.Guard => "Import Guardの記録・保留先へのアクセス",
+            CodeKind.Credentials => "認証情報・保存先へのアクセス",
+            CodeKind.SuspiciousHost => "外部送信・配布に使われる接続先",
+            CodeKind.Startup => "スタートアップへの登録",
+            CodeKind.DynamicCode => "コードの動的読み込み・生成",
+            CodeKind.Process => "外部プログラムの起動・設定",
+            CodeKind.Network => "ネットワーク通信",
+            CodeKind.Install => "パッケージの追加",
+            CodeKind.CompilerSettings => "コンパイル設定の変更",
             CodeKind.Registry => "レジストリの読み書き",
-            CodeKind.CodeWrite => "コードやプラグイン、コンパイル設定を書き出す",
+            CodeKind.CodeWrite => "コード・プラグイン・設定の書き込み",
             CodeKind.NativeCode => "ネイティブコードの呼び出し",
-            CodeKind.Patch => "Unityやほかのツールの動作を書き換える",
+            CodeKind.Patch => "Unity・他ツールの動作変更",
             CodeKind.Delete => "ファイルの削除",
-            CodeKind.Identity => "パソコンや利用者の名前・番号を読む",
-            CodeKind.PersonalFolder => "個人用フォルダなど、プロジェクトの外の場所を調べる",
+            CodeKind.Identity => "PC・ユーザーの識別情報の取得",
+            CodeKind.PersonalFolder => "プロジェクト外のフォルダの参照",
             CodeKind.FileWrite => "ファイルの書き込み",
-            CodeKind.Reflection => "呼び出し先を実行時に決める（読むだけでは追いきれません）",
-            CodeKind.OpenUrl => "ブラウザでページを開く",
-            _ => "コードに書かれた接続先",
+            CodeKind.Reflection => "リフレクション・動的呼び出し",
+            CodeKind.OpenUrl => "ブラウザでURLを開く",
+            _ => "コード内の接続先",
         };
 
         public static string TriggerText(CodeTrigger trigger) => trigger switch
         {
-            CodeTrigger.OnAdd => "追加するとすぐ動く",
-            CodeTrigger.OnEdit => "素材やシーンを扱うと動く",
-            CodeTrigger.OnBuild => "ビルドやアップロードのときに動く",
-            CodeTrigger.OnPlay => "再生中に動く",
-            CodeTrigger.OnOperation => "メニューや画面を操作すると動く",
-            _ => "いつ動くかは不明",
+            CodeTrigger.OnAdd => "追加時に自動実行",
+            CodeTrigger.OnEdit => "素材・シーンの読み込みや編集時",
+            CodeTrigger.OnBuild => "ビルド・アップロード時",
+            CodeTrigger.OnPlay => "再生中",
+            CodeTrigger.OnOperation => "メニュー・画面の操作時",
+            _ => "実行タイミング不明",
         };
     }
 
@@ -1074,19 +1084,30 @@ namespace Roseu7.ImportGuard
         static CodeRules()
         {
             Add(CodeKind.Process, "System.Diagnostics", "Process", "Start .ctor");
-            Add(CodeKind.Process, "System.Diagnostics", "ProcessStartInfo", ".ctor");
+            Add(CodeKind.Process, "System.Diagnostics", "ProcessStartInfo", ".ctor FileName Arguments");
             Add(CodeKind.Process, "UnityEditor", "EditorUtility", "OpenWithDefaultApp");
             Add(CodeKind.Process, "System.Management", "ManagementClass ManagementObject", ".ctor InvokeMethod");
             Add(CodeKind.Network, "UnityEngine.Networking", "UnityWebRequest UnityWebRequestTexture UnityWebRequestAssetBundle UnityWebRequestMultimedia", ".ctor Get Post Put Delete Head GetTexture GetAssetBundle GetAudioClip SendWebRequest");
             Add(CodeKind.Network, "UnityEngine", "WWW", ".ctor LoadFromCacheOrDownload");
-            Add(CodeKind.Network, "System.Net", "WebClient HttpListener", ".ctor");
-            Add(CodeKind.Network, "System.Net", "WebRequest HttpWebRequest FtpWebRequest", "Create CreateHttp CreateDefault GetResponse GetRequestStream");
+            Add(CodeKind.Network, "System.Net", "WebClient", ".ctor DownloadData DownloadDataAsync DownloadDataTaskAsync DownloadFile DownloadFileAsync DownloadFileTaskAsync DownloadString DownloadStringAsync DownloadStringTaskAsync " +
+                "UploadData UploadDataAsync UploadDataTaskAsync UploadFile UploadFileAsync UploadFileTaskAsync UploadString UploadStringAsync UploadStringTaskAsync UploadValues UploadValuesAsync UploadValuesTaskAsync OpenRead OpenReadAsync OpenReadTaskAsync OpenWrite OpenWriteAsync OpenWriteTaskAsync");
+            Add(CodeKind.Network, "System.Net", "HttpListener", ".ctor Start GetContext GetContextAsync BeginGetContext");
+            Add(CodeKind.Network, "System.Net", "WebRequest HttpWebRequest FtpWebRequest", "Create CreateHttp CreateDefault GetResponse GetResponseAsync BeginGetResponse GetRequestStream GetRequestStreamAsync BeginGetRequestStream");
             Add(CodeKind.Network, "System.Net", "Dns", "GetHostEntry GetHostEntryAsync GetHostAddresses GetHostAddressesAsync GetHostByName Resolve");
-            Add(CodeKind.Network, "System.Net.Http", "HttpClient", ".ctor");
-            Add(CodeKind.Network, "System.Net.Sockets", "TcpClient UdpClient Socket TcpListener", ".ctor");
-            Add(CodeKind.Network, "System.Net.WebSockets", "ClientWebSocket", ".ctor");
-            Add(CodeKind.Network, "System.Net.Mail", "SmtpClient", ".ctor");
-            Add(CodeKind.Network, "BestHTTP", "HTTPRequest", ".ctor");
+            Add(CodeKind.Network, "System.Net.Http", "HttpClient", ".ctor GetAsync GetByteArrayAsync GetStreamAsync GetStringAsync PostAsync PutAsync PatchAsync DeleteAsync Send SendAsync");
+            Add(CodeKind.Network, "System.Net.Http", "HttpMessageInvoker", "Send SendAsync");
+            Add(CodeKind.Network, "System.Net.Sockets", "TcpClient", ".ctor Connect ConnectAsync BeginConnect");
+            Add(CodeKind.Network, "System.Net.Sockets", "TcpListener", ".ctor Start AcceptSocket AcceptSocketAsync BeginAcceptSocket AcceptTcpClient AcceptTcpClientAsync BeginAcceptTcpClient");
+            Add(CodeKind.Network, "System.Net.Sockets", "UdpClient", ".ctor Connect Send SendAsync BeginSend Receive ReceiveAsync BeginReceive");
+            Add(CodeKind.Network, "System.Net.Sockets", "Socket", ".ctor Connect ConnectAsync BeginConnect Listen Accept AcceptAsync BeginAccept Send SendAsync BeginSend SendTo SendToAsync BeginSendTo SendFile SendFileAsync BeginSendFile SendPacketsAsync " +
+                "Receive ReceiveAsync BeginReceive ReceiveFrom ReceiveFromAsync BeginReceiveFrom ReceiveMessageFrom ReceiveMessageFromAsync BeginReceiveMessageFrom");
+            Add(CodeKind.Network, "System.Net.WebSockets", "ClientWebSocket", ".ctor ConnectAsync SendAsync ReceiveAsync");
+            Add(CodeKind.Network, "System.Net.WebSockets", "WebSocket", "SendAsync ReceiveAsync");
+            Add(CodeKind.Network, "System.Net.Mail", "SmtpClient", ".ctor Send SendAsync SendMailAsync");
+            Add(CodeKind.Network, "BestHTTP", "HTTPRequest", ".ctor Send");
+            Add(CodeKind.Reflection, "System.Reflection", "MethodInfo MethodBase ConstructorInfo", "Invoke");
+            Add(CodeKind.Reflection, "Microsoft.CSharp.RuntimeBinder", "Binder", "Invoke InvokeMember InvokeConstructor");
+            Add(CodeKind.Reflection, "System", "Activator", "CreateInstance");
             Add(CodeKind.Install, "UnityEditor.PackageManager", "Client", "Add AddAndRemove Embed");
             Add(CodeKind.Install, "UnityEditor", "AssetDatabase", "ImportPackage");
             Add(CodeKind.DynamicCode, "System.Reflection", "Assembly", "Load LoadFrom LoadFile UnsafeLoadFrom LoadWithPartialName");
@@ -1136,7 +1157,10 @@ namespace Roseu7.ImportGuard
 
         // 行頭の空白に改行を含めると、改行を並べただけの.metaで照合が時間切れになる
         public static readonly Regex AnalyzerLabel = Pattern(@"(?:^|\n)[ \t]*-\s*[""']?RoslynAnalyzer\b");
-        public static readonly Regex CompilerOption = Pattern(@"(?:^|\s)[-/](a|analyzer|r|reference)[ \t]*:[ \t]*(?:""([^""\r\n]+)""|(\S+))");
+        // コメントや他の引数の引用符内にあるオプションらしい文字列は読み飛ばす。
+        public static readonly Regex CompilerOption = Pattern(
+            @"(?<!\S)(?:#[^\r\n]*|""(?<option>@)(?<value>[^""\r\n]+)""|[-/](?<option>unsafe[+-]?)(?=\s|$)|" +
+            @"(?:(?<option>@)|[-/](?<option>a|analyzer|r|reference|d|define)[ \t]*:)[ \t]*(?:""(?<value>[^""\r\n]+)""|(?<value>[^\s""]+))|[^\s""]*""[^""\r\n]*"")");
         public static readonly Regex ScopedRegistries = Pattern(@"""scopedRegistries""\s*:\s*\[\s*\{");
         public static readonly Regex Dependencies = Pattern(@"""(?:dependencies|vpmDependencies)""\s*:\s*\{([^{}]*)\}");
         public static readonly Regex DependencyUrl = Pattern(@":\s*""((?:git|ssh|https?|file)[:+@][^""]*)""");

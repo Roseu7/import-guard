@@ -394,6 +394,7 @@ namespace Roseu7.ImportGuard
             readonly Dictionary<int, HashSet<(string Type, CodeRules.Api Api)>> variableApis = new Dictionary<int, HashSet<(string, CodeRules.Api)>>();
             readonly HashSet<int> qualifiedApis = new HashSet<int>();
             readonly HashSet<int> elementSlots = new HashSet<int>();
+            readonly HashSet<int> dynamicSlots = new HashSet<int>();
             readonly Dictionary<int, (string Owner, string Name)> sources = new Dictionary<int, (string, string)>();
             readonly Dictionary<int, CodeMember> declarations = new Dictionary<int, CodeMember>();
             readonly Dictionary<int, int> parents = new Dictionary<int, int>();
@@ -706,6 +707,7 @@ namespace Roseu7.ImportGuard
                     if (At(source + 1).Is(".") && At(source + 2).Kind == 'i') source += 2;
                     sources[slot] = Source(source);
                 }
+                if (type == "dynamic") dynamicSlots.Add(slot);
                 if (type == null || type == "dynamic") return; // 何が入っているか分からない
                 if (!variables.TryGetValue(slot, out var set)) variables[slot] = set = new HashSet<string>();
                 if (set.Count < 512) set.Add(Resolve(type));
@@ -1154,6 +1156,38 @@ namespace Roseu7.ImportGuard
                 }
             }
 
+            // 一覧を読むだけのエディタ拡張は多い。Invokeの対象が一覧の要素か、そこから得たvarのときだけ知らせる。
+            string ReflectedMethod(int at)
+            {
+                // 選択・添字・代入をさかのぼる。CreateDelegateなど、別の値を返す呼び出しでは止める。
+                for (var depth = 0; depth < 8; depth++)
+                {
+                    if (At(at).Is("]")) at = Opening(at) - 1;
+                    if (At(at).Is(")"))
+                    {
+                        var method = Opening(at) - 1;
+                        if (At(method).Is(">") && At(method - 2).Is("<")) method -= 3;
+                        if (!At(method - 1).Is(".")) return null;
+                        var name = t[method].Text;
+                        if (name is "GetMethods" or "GetMembers" or "GetConstructors" or "GetMethod" or "GetConstructor") return name;
+                        if (!(name is "First" or "FirstOrDefault" or "Single" or "SingleOrDefault" or "Where" or "OfType" or "Cast")) return null;
+                        at = method - 2;
+                        continue;
+                    }
+                    var slot = Slot(at);
+                    if (slot < 1 || slot >= at || !At(slot - 1).IsWord("var") || !At(slot + 1).Is("=") && !At(slot + 1).IsWord("in")) return null;
+                    var end = slot + 2;
+                    for (; end < at && end < slot + 202; end++)
+                    {
+                        if (At(end).Is(";") || t[end].Is(",") || t[end].Is(")") || t[end].Is("{")) break;
+                        if (t[end].Is("(") || t[end].Is("[")) end = Closing(end);
+                    }
+                    if (end >= at || end >= slot + 202) return null;
+                    at = end - 1;
+                }
+                return null;
+            }
+
             void Identifier(int i, CodeMember member, bool unknownNew, HashSet<string> refs)
             {
                 var name = t[i].Text;
@@ -1182,6 +1216,16 @@ namespace Roseu7.ImportGuard
                 if (afterDot && At(i + 1).Is("(") && !At(i + 2).Is(")") && At(i + 2).Kind != 's' && !At(i + 2).IsWord("nameof") && !At(i + 2).IsWord("typeof")
                     && (name == "GetMethod" || name == "InvokeMember" || name == "GetType" && At(i - 2).IsWord("Type")))
                     member.hits.Add(new CodeHit { kind = CodeKind.Reflection, what = name, line = line });
+                if ((dynamicSlots.Count > 0 || afterDot && At(i - 2).Is(")")) && At(i + 1).Is("("))
+                {
+                    var target = afterDot ? i - 2 : i;
+                    var open = At(target).Is(")") ? Opening(target) : -1;
+                    if (dynamicSlots.Count > 0 && dynamicSlots.Contains(Slot(target)) ||
+                        open >= 0 && At(open + 1).Is("(") && At(open + 2).IsWord("dynamic") && At(open + 3).Is(")"))
+                        member.hits.Add(new CodeHit { kind = CodeKind.Reflection, what = afterDot ? "dynamic." + name : "dynamicの呼び出し", line = line });
+                }
+                if (name == "Invoke" && afterDot && At(i + 1).Is("(") && ReflectedMethod(i - 2) is string lookup)
+                    member.hits.Add(new CodeHit { kind = CodeKind.Reflection, what = lookup + " → Invoke", line = line });
 
                 // using staticした型のメソッドは、型の名前なしで呼べる
                 if (!afterDot && At(i + 1).Is("("))
@@ -1192,7 +1236,7 @@ namespace Roseu7.ImportGuard
                         if (api != null) Report(api, s.Substring(dot + 1), name, i, member);
                     }
 
-                if (afterDot && (role & Role.Receiver) != 0)
+                if (afterDot && (role & Role.Receiver) != 0 && (name != "FileName" && name != "Arguments" || At(i + 1).Is("=")))
                 {
                     var before = member.hits.Count;
                     foreach (var (type, api) in ReceiverApis(i - 2))
@@ -1232,6 +1276,13 @@ namespace Roseu7.ImportGuard
 
             void Report(CodeRules.Api api, string type, string used, int i, CodeMember member, bool unqualified = false)
             {
+                if (type == "Activator" && used == "CreateInstance")
+                {
+                    var open = At(i + 1).Is("(") ? i + 1 : i + 3;
+                    if (!At(open).Is("(")) return;
+                    if (At(open + 1).IsWord("typeof") && At(open + 2).Is("(") && At(Closing(open + 2) + 1).Text is "," or ")") return;
+                    if (At(open + 1).Kind == 's' && At(open + 2).Is(",") && At(open + 3).Kind == 's' && At(open + 4).Text is "," or ")") return;
+                }
                 if (type == "FileStream" || type == "File" && used == "Open")
                 {
                     var open = At(i + 1).Is("(") ? i + 1 : i + 3;

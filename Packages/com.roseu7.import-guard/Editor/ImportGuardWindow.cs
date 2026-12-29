@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 using UnityEditor;
 using UnityEditorInternal;
 using UnityEngine;
+using UnityEngine.UIElements;
 using Debug = UnityEngine.Debug;
 
 namespace Roseu7.ImportGuard
@@ -35,12 +36,12 @@ namespace Roseu7.ImportGuard
         sealed class InspectionView
         {
             public List<FindingGroup> Attention, Others;
-            public int OtherKinds;
+            public int OtherCount;
         }
 
         sealed class FindingGroup
         {
-            public string Key, Label;
+            public string Key, Label, Timing;
             public CodeFinding[] First;
             public int Count;
         }
@@ -49,14 +50,19 @@ namespace Roseu7.ImportGuard
         List<ImportGuard.Batch> batches = new List<ImportGuard.Batch>();
         List<ImportGuard.ApprovedEntry> approved = new List<ImportGuard.ApprovedEntry>();
         bool showApproved;
+        bool showHelp;
         Vector2 scroll;
         Vector2 approvedScroll;
+        GUIStyle heading, countStyle;
 
         [MenuItem("Tools/パッケージの保留")]
         public static void Open()
         {
             var w = GetWindow<ImportGuardWindow>("パッケージの保留");
             w.minSize = new Vector2(600, 360);
+            w.showApproved = false;
+            w.showHelp = false;
+            w.scroll = Vector2.zero;
             w.Reload();
         }
 
@@ -166,69 +172,76 @@ namespace Roseu7.ImportGuard
 
         void OnGUI()
         {
-            if (batches.Count == 0)
+            heading ??= new GUIStyle(EditorStyles.boldLabel) { wordWrap = true };
+            countStyle ??= new GUIStyle(EditorStyles.label) { alignment = TextAnchor.MiddleRight };
+            using (new EditorGUILayout.HorizontalScope(EditorStyles.toolbar))
             {
+                if (GUILayout.Toggle(!showApproved, $"保留中  {batches.Count}", EditorStyles.toolbarButton, GUILayout.Width(104))) showApproved = false;
+                if (GUILayout.Toggle(showApproved, $"承認履歴  {approved.Count}", EditorStyles.toolbarButton, GUILayout.Width(120))) showApproved = true;
+                GUILayout.FlexibleSpace();
+                showHelp = GUILayout.Toggle(showHelp, "ヘルプ", EditorStyles.toolbarButton, GUILayout.Width(64));
+            }
+            if (showHelp)
                 EditorGUILayout.HelpBox(
-                    "保護は有効です。.unitypackageの読み込みで入ってくるスクリプト・DLLやAssetsの外へ書き込むファイルは、コンパイルの前に自動で保留します。\n" +
-                    "VCCで入れるパッケージと自分で作ったスクリプトは対象外です。プロジェクトにあるものや前に追加したものと同じ中身だけなら保留せずに通します。\n" +
-                    "いま保留しているものはありません。",
-                    MessageType.Info);
+                    ".unitypackage内のスクリプト、DLL、Assets外のファイルなどをコンパイル前に保留します。\n" +
+                    "VCC経由の導入や手動コピーは対象外です。保留中は一部の機能が使えません。\n" +
+                    "静的解析は処理と実行タイミングの推定です。追加前に配布元と内容を確認してください。", MessageType.Info);
+            if (showApproved)
+            {
                 DrawApproved();
                 return;
             }
+            if (batches.Count == 0)
+            {
+                GUILayout.Space(12);
+                EditorGUILayout.LabelField("保留中のパッケージはありません。", EditorStyles.boldLabel);
+                EditorGUILayout.LabelField("Import Guardは有効です。");
+                return;
+            }
 
-            EditorGUILayout.HelpBox(
-                "安全のため読み込みを保留しています。ふつうのギミックやシェーダーでもスクリプトが入っていれば保留します。" +
-                "配布元を思い出し、必要なら中身を確かめてから「追加」か「削除」を選んでください。このウィンドウを閉じても保留は続きます。\n" +
-                "追加するまでプレハブがMissing Scriptになったり、マテリアル専用の設定画面が出なかったりします。Missing Scriptのコンポーネントは消さずに残してください。" +
-                "Unityのインポート画面の一覧に出ていたものもここで保留しています。",
-                MessageType.Info);
-
+            EditorGUILayout.LabelField("閉じても保留は続きます。追加前にMissing Scriptのコンポーネントを削除しないでください。", EditorStyles.wordWrappedLabel);
             scroll = EditorGUILayout.BeginScrollView(scroll);
-            foreach (var batch in batches)
-                DrawBatch(batch);
+            foreach (var batch in batches) DrawBatch(batch);
             EditorGUILayout.EndScrollView();
-            DrawApproved();
         }
 
-        // 覚えている中身を確かめて、間違えて追加したものを忘れさせる
         void DrawApproved()
         {
-            showApproved = EditorGUILayout.Foldout(showApproved, $"前に追加して覚えている中身（{approved.Count}件）", true);
-            if (!showApproved) return;
-            using var _ = new EditorGUILayout.VerticalScope(EditorStyles.helpBox);
             if (approved.Count == 0)
             {
-                EditorGUILayout.LabelField("まだありません。「追加」したファイルの中身を覚えます。", EditorStyles.wordWrappedMiniLabel);
+                EditorGUILayout.LabelField("承認履歴はありません。");
                 return;
             }
             EditorGUILayout.LabelField(
-                "同じ中身が来たら、このパソコンのほかのプロジェクトでも保留せずに通します。忘れると次からは保留します（プロジェクトに同じ中身があるときは通します）。忘れてもプロジェクトに入ったファイルは消えません。",
-                EditorStyles.wordWrappedMiniLabel);
-            // MaxHeightだけだと枠が余白まで広がり、「すべて忘れる」が一覧から離れるので、件数ぶんの高さに固定する
-            approvedScroll = EditorGUILayout.BeginScrollView(approvedScroll, GUILayout.Height(Mathf.Min(approved.Count * (EditorGUIUtility.singleLineHeight + 4), 160)));
-            var width = new[] { GUILayout.Width(60) };
+                "承認はこのPCの全プロジェクトで有効です。取り消しても追加済みのファイルは残ります。プロジェクト内と同じ内容は引き続き保留の対象外です。",
+                EditorStyles.wordWrappedLabel);
+            approvedScroll = EditorGUILayout.BeginScrollView(approvedScroll);
             foreach (var e in approved)
             {
-                using (new EditorGUILayout.HorizontalScope())
+                using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox))
                 {
-                    EditorGUILayout.LabelField(new GUIContent($"{e.file}　（{e.package}、{e.added}）", e.hash), EditorStyles.miniLabel);
-                    if (GUILayout.Button("忘れる", EditorStyles.miniButton, width))
+                    using (new EditorGUILayout.HorizontalScope())
                     {
-                        ImportGuard.ApprovedStore.Remove(e.hash);
-                        Reload();
-                        GUIUtility.ExitGUI();
+                        EditorGUILayout.LabelField(new GUIContent(e.package + "　" + e.added, e.hash), EditorStyles.wordWrappedMiniLabel);
+                        if (GUILayout.Button("承認を取り消す", EditorStyles.miniButton, GUILayout.Width(110)))
+                        {
+                            ImportGuard.ApprovedStore.Remove(e.hash);
+                            Reload();
+                            GUIUtility.ExitGUI();
+                        }
                     }
+                    EditorGUILayout.LabelField(e.file, EditorStyles.wordWrappedLabel);
                 }
             }
             EditorGUILayout.EndScrollView();
-            if (GUILayout.Button("すべて忘れる…", GUILayout.Width(120))
-                && EditorUtility.DisplayDialog("すべて忘れる",
-                    $"覚えている{approved.Count}件をすべて忘れます。次からは同じ中身でも保留します（プロジェクトに同じ中身があるときは通します）。\n忘れてもプロジェクトに入ったファイルは消えません。",
-                    "忘れる", "やめる"))
+            if (GUILayout.Button("すべての承認を取り消す…", GUILayout.Width(180)))
             {
-                ImportGuard.ApprovedStore.Clear();
-                Reload();
+                if (Confirmation.Ask("承認の取り消し", $"すべての承認（{approved.Count}件）を取り消しますか？",
+                    "このPCの全プロジェクトに適用されます。追加済みのファイルは削除されません。", "すべて取り消す"))
+                {
+                    ImportGuard.ApprovedStore.Clear();
+                    Reload();
+                }
                 GUIUtility.ExitGUI();
             }
         }
@@ -238,20 +251,17 @@ namespace Roseu7.ImportGuard
             using var _ = new EditorGUILayout.VerticalScope(EditorStyles.helpBox);
             using (new EditorGUILayout.HorizontalScope())
             {
-                EditorGUILayout.LabelField(batch.PackageName, EditorStyles.boldLabel);
-                GUILayout.FlexibleSpace();
-                GUILayout.Label(batch.Time.ToString("yyyy/MM/dd HH:mm"), EditorStyles.miniLabel);
+                EditorGUILayout.LabelField(batch.PackageName, heading);
+                GUILayout.Label(batch.Time.ToString("yyyy/MM/dd HH:mm"), EditorStyles.miniLabel, GUILayout.ExpandWidth(false));
             }
 
             if (batch.Broken != null) EditorGUILayout.HelpBox(batch.Broken, MessageType.Error);
             if (!views.TryGetValue(batch, out var view))
             {
-                var summary = Summary(batch.Files);
+                var summary = $"{batch.Files.Count}ファイル（{Summary(batch.Files)}）";
                 var fresh = batch.Files.Count - batch.KnownReasons.Count;
                 if (batch.KnownReasons.Count > 0)
-                    summary += fresh > 0
-                        ? $"\nうち同じ中身{batch.KnownReasons.Count}件、初めて{fresh}件（初めてのものを中心に確かめてください）"
-                        : "\nすべて、プロジェクトにあるものか前に追加したものと同じ中身です";
+                    summary += $"　初回 {fresh}件 / 同一内容 {batch.KnownReasons.Count}件";
                 // どちらの組も元の順序のままにして、初めてのものを先に見せる。
                 var ordered = new List<string>(batch.Files.Count);
                 foreach (var file in batch.Files)
@@ -261,36 +271,42 @@ namespace Roseu7.ImportGuard
                         if (batch.KnownReasons.ContainsKey(file)) ordered.Add(file);
                 views.Add(batch, view = new BatchView { Summary = summary, Files = ordered });
             }
-            if (batch.Files.Count > 0) EditorGUILayout.LabelField(view.Summary, EditorStyles.wordWrappedMiniLabel);
+            if (batch.Files.Count > 0) EditorGUILayout.LabelField(view.Summary, EditorStyles.wordWrappedLabel);
             if (batch.Failed.Count > 0)
                 EditorGUILayout.HelpBox("保留に失敗した項目があります。\n" + string.Join("\n", batch.Failed), MessageType.Error);
             if (batch.Rejected.Count > 0)
                 EditorGUILayout.HelpBox(string.Join("\n", batch.Rejected.Select(ImportGuard.RejectionText)), MessageType.Warning);
 
-            var isExpanded = expanded.Contains(batch.Dir);
-            foreach (var rel in isExpanded ? view.Files : view.Files.Take(CollapsedFileCount))
-            {
-                var label = batch.KnownReasons.TryGetValue(rel, out var reason) ? $"{rel}　（{reason}）" : rel;
-                EditorGUILayout.SelectableLabel(label, GUILayout.Height(EditorGUIUtility.singleLineHeight));
-            }
-            if (batch.Files.Count > CollapsedFileCount && GUILayout.Button(isExpanded ? "たたむ" : $"ほか{batch.Files.Count - CollapsedFileCount}件を表示", EditorStyles.miniButton, GUILayout.Width(140)))
-            {
-                if (!expanded.Remove(batch.Dir)) expanded.Add(batch.Dir);
-            }
-
             DrawInspection(batch);
+            if (batch.Files.Count > 0 && Foldout(batch, "files", $"ファイル一覧（{batch.Files.Count}件）"))
+            {
+                var all = expanded.Contains(batch.Dir);
+                foreach (var rel in all ? view.Files : view.Files.Take(CollapsedFileCount))
+                {
+                    var name = rel.Substring(rel.LastIndexOf('/') + 1);
+                    var label = batch.KnownReasons.TryGetValue(rel, out var reason) ? $"{name}　（{reason}）" : name;
+                    EditorGUILayout.LabelField(label, EditorStyles.wordWrappedLabel);
+                    var height = EditorStyles.wordWrappedMiniLabel.CalcHeight(new GUIContent(rel), Mathf.Max(100, position.width - 52));
+                    EditorGUILayout.SelectableLabel(rel, EditorStyles.wordWrappedMiniLabel, GUILayout.Height(height));
+                }
+                if (batch.Files.Count > CollapsedFileCount && GUILayout.Button(all ? $"先頭{CollapsedFileCount}件のみ表示" : $"残り{batch.Files.Count - CollapsedFileCount}件を表示", EditorStyles.miniButton, GUILayout.Width(140)))
+                {
+                    if (!expanded.Remove(batch.Dir)) expanded.Add(batch.Dir);
+                }
+            }
 
             var hasScan = scanResults.TryGetValue(batch.Dir, out var scan);
             // 検出なし以外（検出・検査エラー・起動失敗）はすべて赤で目立たせる
             if (hasScan) EditorGUILayout.HelpBox(scan.Text, scan.Clean ? MessageType.None : MessageType.Error);
 
+            GUILayout.Space(6);
             // 確かめる操作を左、決める操作を右に分けて、追加と削除を押し間違えないようにする
             using (new EditorGUILayout.HorizontalScope())
             {
                 // ファイルを渡すとfilesの中を開いた状態になる（フォルダを渡すとその親が開く）
                 if (GUILayout.Button("フォルダを開く"))
                     EditorUtility.RevealInFinder(batch.Files.Count > 0 ? batch.StoredPath(batch.Files[0]) : batch.Dir);
-                if (GUILayout.Button(new GUIContent("相談用に一覧をコピー", "保留先とファイルの一覧、調べた結果、失敗の記録をコピーします。ファイルの中身は入りません。")))
+                if (GUILayout.Button(new GUIContent("レポートをコピー", "保留先のパス、ファイル一覧、解析結果、失敗の記録をコピーします。ファイル本体は含みません。")))
                 {
                     EditorGUIUtility.systemCopyBuffer = ImportGuard.ClipboardText(batch, Result(batch)?.ClipboardText(), hasScan ? scan.Text : null);
                     ShowNotification(new GUIContent("コピーしました"), 1.5);
@@ -304,24 +320,31 @@ namespace Roseu7.ImportGuard
                 }
                 GUILayout.FlexibleSpace();
                 GUILayout.Space(24);
-                if (GUILayout.Button(batch.Files.Count > 0 ? "削除…" : "この記録を削除…") && ConfirmDiscard(batch))
+                // モーダルを開くとIMGUIのレイアウトが作り直されるので、キャンセル時も描画を抜ける。
+                if (GUILayout.Button(batch.Files.Count > 0 ? "削除…" : "この記録を削除…"))
                 {
-                    try
+                    if (ConfirmDiscard(batch))
                     {
-                        ImportGuard.Discard(batch);
-                        scanResults.Remove(batch.Dir);
+                        try
+                        {
+                            ImportGuard.Discard(batch);
+                            scanResults.Remove(batch.Dir);
+                        }
+                        catch (Exception e)
+                        {
+                            EditorUtility.DisplayDialog("削除できませんでした", $"保留していたファイルを削除できませんでした（{e.Message}）。中のファイルを開いているアプリを閉じてからもう一度削除してください。", "OK");
+                        }
+                        Reload();
                     }
-                    catch (Exception e)
-                    {
-                        EditorUtility.DisplayDialog("削除できませんでした", $"保留していたファイルを削除できませんでした（{e.Message}）。中のファイルを開いているアプリを閉じてからもう一度削除してください。", "OK");
-                    }
-                    Reload();
                     GUIUtility.ExitGUI();
                 }
                 using (new EditorGUI.DisabledScope(batch.Files.Count == 0))
                 {
-                    if (GUILayout.Button($"{batch.Files.Count}件をプロジェクトに追加…"))
+                    if (GUILayout.Button($"{batch.Files.Count}件を追加…"))
+                    {
                         TryAdd(batch, hasScan ? scan : ((bool, string)?)null);
+                        GUIUtility.ExitGUI();
+                    }
                 }
             }
         }
@@ -329,61 +352,77 @@ namespace Roseu7.ImportGuard
         void DrawInspection(ImportGuard.Batch batch)
         {
             if (!inspections.TryGetValue(batch.Dir, out var inspection)) return;
+            GUILayout.Space(4);
             if (!inspection.Task.IsCompleted)
             {
-                EditorGUILayout.LabelField("中身を調べています…（待たずに操作できます）", EditorStyles.miniLabel);
+                EditorGUILayout.LabelField("静的解析中…", EditorStyles.boldLabel);
                 return;
             }
             var result = Result(batch);
             using (new EditorGUILayout.HorizontalScope())
             {
-                EditorGUILayout.LabelField(new GUIContent("調べて分かったこと", "コードを実行せずに読んだ結果です。良し悪しは判定しません。"), EditorStyles.boldLabel);
-                GUILayout.FlexibleSpace();
-                if (GUILayout.Button("調べ直す", EditorStyles.miniButton, GUILayout.Width(70))) Inspect(batch, true);
+                EditorGUILayout.LabelField(new GUIContent("静的解析結果", "コードを実行せずに推定した結果です。安全性は保証されません。"), EditorStyles.boldLabel);
+                if (GUILayout.Button("再解析", EditorStyles.miniButton, GUILayout.Width(64))) Inspect(batch, true);
             }
             if (result == null)
             {
-                EditorGUILayout.HelpBox($"調べられませんでした（{inspection.Task.Exception?.GetBaseException().Message ?? "中断しました"}）。", MessageType.Error);
+                EditorGUILayout.HelpBox($"解析できませんでした（{inspection.Task.Exception?.GetBaseException().Message ?? "中断"}）。", MessageType.Error);
                 return;
             }
 
             if (!results.TryGetValue(result, out var view))
             {
-                view = new InspectionView();
-                view.Attention = GroupFindings(result.Attention, "warn");
-                view.OtherKinds = result.Findings.Where(f => !f.Attention).Select(f => f.Hit.kind).Distinct().Count();
+                view = new InspectionView
+                {
+                    Attention = GroupFindings(result.Attention, "warn"),
+                    OtherCount = result.Findings.Count(f => !f.Attention),
+                };
                 results.Add(result, view);
             }
-            if (view.Attention.Count == 0 && result.Unread.Count > 0)
-                EditorGUILayout.HelpBox("読めなかった部分があります。追加する前に下の一覧を確認してください。", MessageType.Warning);
-            else if (view.Attention.Count == 0)
-                EditorGUILayout.LabelField("先に知らせたい処理は見つかりませんでした。見落としもあるので、安全という意味ではありません。", EditorStyles.wordWrappedMiniLabel);
-            else
+            if (result.Unread.Count > 0 && Foldout(batch, "unread", $"解析できなかった項目（{result.Unread.Count}件）",
+                EditorGUIUtility.IconContent("console.warnicon.sml").image))
+                foreach (var u in result.Unread) EditorGUILayout.LabelField(u, EditorStyles.wordWrappedLabel);
+
+            if (view.Attention.Count > 0)
             {
-                EditorGUILayout.LabelField("先に確かめてほしいところ（ふつうのツールでも使うことがあります）", EditorStyles.wordWrappedMiniLabel);
+                EditorGUILayout.LabelField("要確認", EditorStyles.boldLabel);
                 DrawFindings(batch, view.Attention);
             }
-            if (result.Unread.Count > 0 && Foldout(batch, "unread", $"読めなかったところ（{result.Unread.Count}件）"))
-                foreach (var u in result.Unread) EditorGUILayout.LabelField(u, EditorStyles.wordWrappedMiniLabel);
-            if (view.OtherKinds > 0 && Foldout(batch, "others", $"ほかに使っている機能（{view.OtherKinds}種類）"))
+            else if (result.Unread.Count == 0)
+                EditorGUILayout.LabelField("要確認の項目はありません。安全性を保証するものではありません。", EditorStyles.wordWrappedLabel);
+            if (view.OtherCount > 0 && Foldout(batch, "others", $"その他の検出結果（{view.OtherCount}件）"))
                 DrawFindings(batch, view.Others ??= GroupFindings(result.Findings.Where(f => !f.Attention), "other"));
         }
 
-        bool Foldout(ImportGuard.Batch batch, string key, string label)
+        bool Foldout(ImportGuard.Batch batch, string key, string label, Texture icon = null, FindingGroup group = null)
         {
             key = batch.Dir + "\n" + key;
             var open = expanded.Contains(key);
-            var now = EditorGUILayout.Foldout(open, new GUIContent(label, label), true);
+            var row = EditorGUILayout.GetControlRect(false, 20);
+            var now = EditorGUI.Foldout(row, open, icon == null ? label : "", true);
+            if (icon != null)
+            {
+                GUI.DrawTexture(new Rect(row.x + 14, row.y + 2, 16, 16), icon, ScaleMode.ScaleToFit);
+                GUI.Label(new Rect(row.x + 32, row.y, row.width - 32, row.height), label, EditorStyles.boldLabel);
+            }
+            if (group != null)
+            {
+                GUI.Label(new Rect(row.xMax - 264, row.y, 192, row.height), group.Timing);
+                GUI.Label(new Rect(row.xMax - 72, row.y, 70, row.height), $"{group.Count}件", countStyle);
+            }
             if (now && !open) expanded.Add(key);
             if (!now && open) expanded.Remove(key);
             return now;
         }
 
+        // 接続先の文字列には実行タイミングを付けない。
         static List<FindingGroup> GroupFindings(IEnumerable<CodeFinding> findings, string group) =>
             findings.GroupBy(f => (Kind: f.Hit.kind, When: f.Hit.kind == CodeKind.Host ? CodeTrigger.Unknown : f.Trigger))
+                .OrderByDescending(g => g.Key.When == CodeTrigger.OnAdd)
                 .Select(g => new FindingGroup
                 {
-                    Key = group + g.Key, Label = Inspection.Summary(g.Key.Kind, g),
+                    Key = group + g.Key, Label = CodeInspector.KindText(g.Key.Kind),
+                    Timing = g.Key.Kind == CodeKind.Host ? "" : CodeInspector.TriggerText(g.Key.When),
                     First = g.Take(50).ToArray(), Count = g.Count(),
                 }).ToList();
 
@@ -392,25 +431,32 @@ namespace Roseu7.ImportGuard
             using var _ = new EditorGUI.IndentLevelScope();
             foreach (var kind in groups)
             {
-                if (!Foldout(batch, kind.Key, kind.Label)) continue;
+                if (!Foldout(batch, kind.Key, kind.Label, group: kind)) continue;
+                using var details = new EditorGUI.IndentLevelScope();
                 foreach (var f in kind.First)
+                {
                     using (new EditorGUILayout.HorizontalScope())
                     {
-                        EditorGUILayout.LabelField(Inspection.Describe(f), EditorStyles.wordWrappedMiniLabel);
+                        EditorGUILayout.LabelField(f.Hit.what, EditorStyles.wordWrappedLabel);
                         // DLLは開いても読めないので、行番号のあるスクリプトだけ
-                        if (f.Hit.line > 0 && GUILayout.Button("開く", EditorStyles.miniButton, GUILayout.Width(40)))
+                        if (f.Hit.line > 0 && GUILayout.Button("開く", EditorStyles.miniButton, GUILayout.Width(48)))
                             InternalEditorUtility.OpenFileAtLineExternal(batch.StoredPath(f.File), f.Hit.line);
                     }
+                    var location = f.Hit.line > 0 ? $"{f.File}:{f.Hit.line}" : f.File;
+                    var route = f.Route ?? f.Where;
+                    EditorGUILayout.LabelField(string.IsNullOrEmpty(route) ? location : location + "\n" + route, EditorStyles.wordWrappedMiniLabel);
+                    if (f.Ambiguous) EditorGUILayout.LabelField("同名の呼び出し元が複数あり、追加時に実行される可能性があります。", EditorStyles.wordWrappedLabel);
+                    GUILayout.Space(4);
+                }
                 if (kind.Count > kind.First.Length) EditorGUILayout.LabelField($"ほか{kind.Count - kind.First.Length}件", EditorStyles.miniLabel);
             }
         }
 
         static bool ConfirmDiscard(ImportGuard.Batch batch) =>
-            EditorUtility.DisplayDialog("削除",
-                batch.Files.Count > 0
-                    ? $"「{batch.PackageName}」で保留した{batch.Files.Count}件を削除します。元には戻せません。\n元の.unitypackageとすでに読み込んだプレハブなどの素材は残ります。必要になったらもう一度読み込んでください。"
-                    : $"「{batch.PackageName}」の記録を削除します。",
-                "削除する", "やめる");
+            Confirmation.Ask("保留の削除", batch.Files.Count > 0
+                    ? $"「{batch.PackageName}」の保留ファイル{batch.Files.Count}件を削除しますか？"
+                    : $"「{batch.PackageName}」の記録を削除しますか？",
+                "この操作は元に戻せません。元の.unitypackageとインポート済みの素材は残ります。", "削除する");
 
         void TryAdd(ImportGuard.Batch batch, (bool Clean, string Text)? scan)
         {
@@ -435,7 +481,6 @@ namespace Roseu7.ImportGuard
                 EditorUtility.DisplayDialog("追加できませんでした", e.Message, "OK");
             }
             Reload();
-            GUIUtility.ExitGUI();
         }
 
         static readonly char[] PathSuffix = { '.', ' ' };
@@ -455,13 +500,13 @@ namespace Roseu7.ImportGuard
                 else byGuid++;
             }
             var parts = new List<string>();
-            if (cs > 0) parts.Add($"C#スクリプト{cs}件");
-            if (dll > 0) parts.Add($"DLL{dll}件");
-            if (winmd > 0) parts.Add($"WinMDファイル{winmd}件");
-            if (native > 0) parts.Add($"ネイティブプラグイン{native}件（.dylib / .so）");
-            if (settings > 0) parts.Add($"コンパイルの設定ファイル{settings}件");
-            if (byGuid > 0) parts.Add($"既存の保留対象とGUIDが一致するファイル{byGuid}件");
-            if (outside > 0) parts.Add($"Assetsの外{outside}件（ふつうのパッケージには入っていません）");
+            if (cs > 0) parts.Add($"C# {cs}");
+            if (dll > 0) parts.Add($"DLL {dll}");
+            if (winmd > 0) parts.Add($"WinMD {winmd}");
+            if (native > 0) parts.Add($"ネイティブプラグイン {native}");
+            if (settings > 0) parts.Add($"コンパイル設定 {settings}");
+            if (byGuid > 0) parts.Add($"既存の保留対象とGUID一致 {byGuid}");
+            if (outside > 0) parts.Add($"Assets外 {outside}");
             return string.Join(" / ", parts);
         }
 
@@ -471,30 +516,90 @@ namespace Roseu7.ImportGuard
             var same = plan.Count(p => p.Same);
             var added = plan.Count(p => !p.Overwrite);
             var outside = plan.Where(p => !p.Dest.StartsWith("Assets/", StringComparison.Ordinal)).Select(p => p.Dest).ToList();
-            var msg = new StringBuilder();
-            if (scan.HasValue && !scan.Value.Clean) msg.Append("注意: Defenderの検査で脅威が見つかったか、エラーが起きています。\n\n");
-            if (batch.Failed.Count > 0 || batch.Rejected.Count > 0) msg.Append("注意: 保留に失敗した項目か、読み込みから除外した項目があります。\n\n");
-            msg.Append($"「{batch.PackageName}」の{plan.Count}件をプロジェクトに追加します。\n新規{added}件 / 中身が変わる上書き{changed.Count}件 / 同じ中身（変化なし）{same}件\n");
-            if (inspection == null) msg.Append("\n注意: この中身の解析結果を取得できていません。\n");
-            else if (!inspection.Covers(plan)) msg.Append("\n注意: 未検査のファイルか、検査時と中身が異なるファイルがあります。\n");
+            var counts = new List<string>();
+            if (added > 0) counts.Add($"新規 {added}件");
+            if (changed.Count > 0) counts.Add($"上書き {changed.Count}件");
+            if (same > 0) counts.Add($"変更なし {same}件");
+            var msg = new StringBuilder(string.Join(" / ", counts)).AppendLine();
+            if (scan.HasValue && !scan.Value.Clean) msg.AppendLine("注意：Defenderで脅威を検出したか、検査に失敗しました。");
+            if (batch.Failed.Count > 0 || batch.Rejected.Count > 0) msg.AppendLine("注意：保留失敗または除外された項目があります。");
+            if (inspection == null) msg.AppendLine("注意：解析結果がありません。");
+            else if (!inspection.Covers(plan)) msg.AppendLine("注意：未解析または解析後に変更されたファイルがあります。");
             else
             {
-                if (inspection.Unread.Count > 0) msg.Append($"\n注意: 読めなかったところが{inspection.Unread.Count}件あります。\n");
-                if (inspection.Attention.Any()) msg.Append("\n先に確かめてほしいところ:\n").Append(List(inspection.Attention.GroupBy(f => f.Hit.kind).Select(g => Inspection.Summary(g.Key, g)).ToList()));
+                if (inspection.Unread.Count > 0) msg.AppendLine($"注意：解析できなかった項目 {inspection.Unread.Count}件");
+                if (inspection.Attention.Any())
+                {
+                    msg.AppendLine().AppendLine("要確認");
+                    foreach (var g in GroupFindings(inspection.Attention, "warn"))
+                        msg.AppendLine($"・{g.Label}（{g.Timing}）{g.Count}件");
+                }
             }
-            if (changed.Count > 0) msg.Append("\n中身が変わるファイル:\n").Append(List(changed));
-            if (outside.Count > 0) msg.Append("\nAssetsの外（パッケージの設定など）へ書き込むファイル:\n").Append(List(outside));
-            msg.Append("\nUnityのインポート画面でチェックを外したものも、ここにあれば追加されます。");
-            msg.Append("\n追加するとUnityで動くようになり、エディタ拡張ならすぐに実行されます。信頼できる配布元のものだけを追加してください。");
-            // Assetsの外は覚えずに毎回保留する（ImportGuard.KnownReason）ので、覚えると言わない
+            if (changed.Count > 0) msg.Append("\n上書きするファイル\n").Append(List(changed));
+            if (outside.Count > 0) msg.Append("\nAssets外への書き込み\n").Append(List(outside));
+            msg.Append("\nインポート画面でチェックを外した保留項目も追加されます。");
+            msg.Append("\nエディタ拡張は追加直後に実行される場合があります。");
+            // Assetsの外は毎回保留するため、自動承認の対象と混同させない。
             if (outside.Count < plan.Count)
-                msg.Append(outside.Count > 0
-                    ? "\nAssetsの中に追加した中身は自動で覚えます。次からは、このパソコンのほかのプロジェクトでも同じ中身なら保留せずに通します。Assetsの外のファイルは次も保留します。"
-                    : "\n追加した中身は自動で覚えます。次からは、このパソコンのほかのプロジェクトでも同じ中身なら保留せずに通します。");
-            return EditorUtility.DisplayDialog("プロジェクトに追加", msg.ToString(), "追加する", "やめる");
+                msg.Append("\nAssets内の同じ内容は、このPCの全プロジェクトで自動承認されます。");
+            if (outside.Count > 0) msg.Append("\nAssets外のファイルは次回も保留します。");
+            return Confirmation.Ask("プロジェクトに追加", $"「{batch.PackageName}」の{plan.Count}件を追加しますか？", msg.ToString(), "追加する");
         }
 
         static string List(List<string> paths) =>
             string.Join("\n", paths.Take(6).Select(p => "・" + p)) + (paths.Count > 6 ? $"\n…ほか{paths.Count - 6}件\n" : "\n");
+
+        // DisplayDialogのボタンを入れ替えるとEscでも実行される。明示的に実行ボタンを押したときだけ確定する。
+        sealed class Confirmation : EditorWindow
+        {
+            public static bool Ask(string title, string question, string message, string action)
+            {
+                var dialog = CreateInstance<Confirmation>();
+                dialog.titleContent = new GUIContent(title);
+                const float width = 540;
+                var height = EditorStyles.wordWrappedLabel.CalcHeight(new GUIContent(question + "\n" + message), width - 60);
+                var size = new Vector2(width, Mathf.Clamp(height + 90, 160, 520));
+                var center = focusedWindow != null ? focusedWindow.position.center : EditorGUIUtility.GetMainWindowPosition().center;
+                dialog.minSize = new Vector2(420, 150);
+                dialog.position = new Rect(center - size / 2, size);
+                var root = dialog.rootVisualElement;
+                root.style.paddingLeft = root.style.paddingRight = 14;
+                root.style.paddingTop = root.style.paddingBottom = 12;
+                var body = new ScrollView(ScrollViewMode.Vertical);
+                body.style.minHeight = 0;
+                body.style.flexGrow = 1;
+                root.Add(body);
+                // パッケージ名とパスに含まれるタグは装飾として解釈しない。
+                var heading = new Label(question) { enableRichText = false };
+                heading.style.unityFontStyleAndWeight = FontStyle.Bold;
+                heading.style.whiteSpace = WhiteSpace.Normal;
+                heading.style.marginBottom = 8;
+                body.Add(heading);
+                body.Add(new Label(message) { enableRichText = false, style = { whiteSpace = WhiteSpace.Normal } });
+
+                var buttons = new VisualElement();
+                buttons.style.flexDirection = FlexDirection.Row;
+                buttons.style.justifyContent = Justify.FlexEnd;
+                buttons.style.marginTop = 10;
+                buttons.style.flexShrink = 0;
+                root.Add(buttons);
+                var accepted = false;
+                var cancel = new Button(dialog.Close) { text = "キャンセル" };
+                var confirm = new Button(() => { accepted = true; dialog.Close(); }) { text = action };
+                cancel.style.minWidth = confirm.style.minWidth = 108;
+                cancel.style.height = confirm.style.height = 26;
+                buttons.Add(cancel);
+                buttons.Add(confirm);
+                root.RegisterCallback<KeyDownEvent>(e =>
+                {
+                    if (e.keyCode != KeyCode.Escape) return;
+                    e.StopPropagation();
+                    dialog.Close();
+                }, TrickleDown.TrickleDown);
+                cancel.schedule.Execute(() => cancel.Focus());
+                dialog.ShowModalUtility();
+                return accepted;
+            }
+        }
     }
 }

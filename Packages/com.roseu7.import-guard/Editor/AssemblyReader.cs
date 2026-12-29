@@ -700,6 +700,9 @@ namespace Roseu7.ImportGuard
             var number = -1; // 直前に積んだ小さい整数
             int numberCount = 0, secondNumber = 0; // 呼び出しごとに個数とFileAccessに当たる2つ目だけを使う
             var constant = false; // 直前の呼び出しのあとに、文字列をそのまま積んだか
+            var lastStringEnd = -1;
+            var literalNames = false;
+            var typeLiteral = false;
             (string Ns, string Name, int Def) argument = default; // 直前の型引数かtypeofの型
             void Call(int method)
             {
@@ -770,6 +773,7 @@ namespace Roseu7.ImportGuard
             // 呼び出し方にかかわらず知らせるものがなければfalse
             bool External(string ns, string type, string name, int row)
             {
+                if (ns == "System.Diagnostics" && type == "ProcessStartInfo" && name.StartsWith("get_", StringComparison.Ordinal)) return false;
                 if (name.StartsWith("get_", StringComparison.Ordinal) || name.StartsWith("set_", StringComparison.Ordinal)) name = name.Substring(4);
                 var named = constant && CodeRules.Invokers.Contains(name);
                 if (named)
@@ -792,6 +796,12 @@ namespace Roseu7.ImportGuard
                     member.hits.Add(new CodeHit { kind = CodeKind.Reflection, what = name });
                 var api = CodeRules.Find(ns, type, name);
                 if (api == null) return certificate || reflection || loader || maker || CodeRules.Invokers.Contains(name);
+                if (type == "Activator" && name == "CreateInstance")
+                {
+                    // CreateInstance<T>()、typeof(T)、直接書いた型名は呼び出し先が決まっている。
+                    var parameter = FirstParameter(row);
+                    if (parameter == 0 || parameter == 0x12 && typeLiteral || parameter == 0x0E && literalNames) return true;
+                }
                 // 引数は開き方、読み書きの区別の順。区別が1なら読むだけ
                 if ((type == "FileStream" || type == "File" && name == "Open") && numberCount > 1 && secondNumber == 1) return true;
                 // SpecialFolderの名前はコンパイルすると番号になる（7と24がスタートアップ）
@@ -831,6 +841,9 @@ namespace Roseu7.ImportGuard
                     case OperandType.InlineR: at += 8; break;
                     case OperandType.InlineSwitch: at = checked(at + 4 + I32(at) * 4); break;
                     case OperandType.InlineString:
+                        // CreateInstance(assemblyName, typeName)は片方だけ文字列でも呼べる。
+                        literalNames = lastStringEnd == at - 1;
+                        lastStringEnd = at + 4;
                         var offset = I32(at) & 0xFFFFFF;
                         var (start, length) = Blob("#US", offset);
                         if (length > 1)
@@ -869,9 +882,11 @@ namespace Roseu7.ImportGuard
                         if (op == OperandType.InlineMethod)
                         {
                             constant = false;
+                            literalNames = false;
                             numberCount = 0;
                             // typeofは「型を積む → GetTypeFromHandle」の順になる
-                            if (table != MemberRef || Text(MemberRef, row, 1) != "GetTypeFromHandle") argument = default;
+                            typeLiteral = table == MemberRef && Text(MemberRef, row, 1) == "GetTypeFromHandle";
+                            if (!typeLiteral) argument = default;
                         }
                         at += 4;
                         break;

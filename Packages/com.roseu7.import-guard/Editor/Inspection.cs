@@ -108,26 +108,6 @@ namespace Roseu7.ImportGuard
         public bool Covers(List<ImportGuard.AddItem> plan) =>
             plan.Count == keys.Count && plan.All(i => keys.TryGetValue(i.Rel, out var key) && key == InspectionCache.Key(i.Rel, i.Asset, i.Meta));
 
-        /// <summary>種類ごとに1行へまとめる</summary>
-        public static string Summary(CodeKind kind, IEnumerable<CodeFinding> findings)
-        {
-            var names = new HashSet<string>();
-            var first = new List<string>(3);
-            CodeTrigger? when = null;
-            var mixed = false;
-            foreach (var finding in findings)
-            {
-                var name = finding.Hit.what;
-                if (names.Add(name) && first.Count < 3) first.Add(name);
-                if (when == null) when = finding.Trigger;
-                else if (when != finding.Trigger) mixed = true;
-            }
-            var text = string.Join("、", first.Select(w => w.Length > 40 ? w.Substring(0, 40) + "…" : w)) + (names.Count > 3 ? $"など{names.Count}種類" : "");
-            // 接続先の一覧のように、動くきっかけに意味がないものには付けない
-            var timing = !mixed && when.HasValue ? CodeInspector.TriggerText(when.Value) : "動くタイミングは処理ごとに異なります";
-            return CodeInspector.KindText(kind) + (kind == CodeKind.Host ? "" : $"（{timing}）") + ": " + text;
-        }
-
         public static string Describe(CodeFinding f)
         {
             var place = f.Route ?? f.Where;
@@ -137,11 +117,11 @@ namespace Roseu7.ImportGuard
         public string ClipboardText()
         {
             var sb = new StringBuilder();
-            sb.AppendLine("Import Guardがコードを実行せずに読んだ結果（良し悪しの判定ではなく、見落としもあります）:");
+            sb.AppendLine("Import Guard 静的解析結果（安全性を保証するものではありません）");
             foreach (var f in Findings.Take(200)) sb.AppendLine($"- {(f.Attention ? "【要確認】" : "")}{CodeInspector.KindText(f.Hit.kind)}: {Describe(f)}");
             if (Findings.Count > 200) sb.AppendLine($"- ほか{Findings.Count - 200}件");
-            if (Findings.Count == 0) sb.AppendLine(Unread.Count > 0 ? "- 読めた範囲では、知らせる対象の処理は見つかりませんでした（下の読めなかったところは調べていません）" : "- 知らせる対象の処理は見つかりませんでした");
-            foreach (var u in Unread) sb.AppendLine("- 読めなかったところ: " + u);
+            if (Findings.Count == 0) sb.AppendLine("- 解析した範囲で検出なし");
+            foreach (var u in Unread) sb.AppendLine("- 解析できなかった項目: " + u);
             return sb.ToString();
         }
     }
@@ -329,7 +309,7 @@ namespace Roseu7.ImportGuard
                         Trim(0);
                         Measure();
                     }
-                    EditorGUILayout.LabelField("消しても、前に追加して覚えている中身はそのまま残ります。", EditorStyles.wordWrappedMiniLabel);
+                    EditorGUILayout.LabelField("解析結果を消しても承認履歴は残ります。", EditorStyles.wordWrappedMiniLabel);
                 },
             };
         }

@@ -32,6 +32,7 @@ static class Program
             return 0;
         }
         Scripts();
+        ClientAndReflectionCalls();
         Ordinary();
         Dll();
         Others();
@@ -76,6 +77,35 @@ static class Program
 
     static string OnLoad(string body, string usings = "using System.Diagnostics;") =>
         $"using UnityEditor; {usings} [InitializeOnLoad] static class A {{ static A() {{ {body} }} }}";
+
+    static void ClientAndReflectionCalls()
+    {
+        const string imports = "using System; using System.Net; using System.Reflection; using System.Linq;";
+        var source = Run(OnLoad("var c = (WebClient)Activator.CreateInstance(typeof(WebClient)); c.DownloadString(uri);", imports));
+        Check("型から生成した値でも通信メソッドを表示する", source.Any(f => f.Hit.what == "WebClient.DownloadString" && f.Attention)
+            && !source.Any(f => f.Hit.kind == CodeKind.Reflection), source);
+        foreach (var (type, call) in new[] {
+            ("System.Net.WebClient", "UploadData(uri, data)"), ("System.Net.Http.HttpClient", "GetAsync(uri)"),
+            ("System.Net.Sockets.Socket", "Send(data)"), ("System.Net.Sockets.TcpClient", "ConnectAsync(host, port)"),
+            ("System.Net.Sockets.UdpClient", "ReceiveAsync()"), ("System.Net.WebSockets.ClientWebSocket", "SendAsync(data, kind, true, token)"),
+            ("System.Net.Mail.SmtpClient", "SendMailAsync(message)") })
+            Finds(type + "を引数で受け取る", CodeKind.Network, CodeTrigger.Unknown, $"class A {{ void F({type} c) {{ c.{call}; }} }}");
+        var settings = Run("using System.Diagnostics; class A { void Set(ProcessStartInfo p) { p.FileName = path; } string Read(ProcessStartInfo p) => p.FileName; }");
+        Check("受け取った起動設定は書き込みだけを表示する", settings.Count == 1 && settings[0].Hit.what == "ProcessStartInfo.FileName" && settings[0].Where == "A.Set", settings);
+        foreach (var body in new[] { "var m = typeof(A).GetMethods()[0]; m.Invoke(null, null);",
+                     "var list = typeof(A).GetMethods(); foreach (var m in list) m.Invoke(null, null);",
+                     "typeof(A).GetMembers().OfType<MethodInfo>().First().Invoke(null, null);",
+                     "typeof(A).GetConstructors()[0].Invoke(null);", "MethodBase m = Find(); m.Invoke(null, null);",
+                     "Activator.CreateInstance(t);", "Activator.CreateInstance(\"Example\", name);",
+                     "dynamic d = Get(); d.Run();", "dynamic d = Get(); d();", "((dynamic)obj).Run();" })
+        {
+            var found = Run(OnLoad(body, imports));
+            Check("実行時に決まる呼び出しは通常表示 " + body, found.Any(f => f.Hit.kind == CodeKind.Reflection && f.Trigger == CodeTrigger.OnAdd)
+                && !found.Any(f => f.Attention), found);
+        }
+        var ordinary = Run(OnLoad("var names = typeof(A).GetMembers(); Action action = Get(); action.Invoke(); dynamic unused = null; Activator.CreateInstance<object>(); var a = typeof(A).GetMethod(\"Go\").CreateDelegate<Action>(); a.Invoke();", imports));
+        Check("一覧取得、通常のデリゲート、型指定の生成だけでは動的呼び出しにしない", !ordinary.Any(f => f.Hit.kind == CodeKind.Reflection || f.Attention), ordinary);
+    }
 
     static void Scripts()
     {
@@ -322,6 +352,13 @@ static class Program
         Is("スタートアップのフォルダ", CodeKind.Startup, CodeTrigger.Unknown, "SampleUnused.Go");
         Is("呼び出し元なし", CodeKind.DynamicCode, CodeTrigger.Unknown, "SampleUnused.Go");
         Check("DLL: すべて読めた", report.unread.Count == 0, found);
+        var calls = found.Where(f => f.Where.StartsWith("SampleCalls.", StringComparison.Ordinal)).ToList();
+        Check("DLLで受け取ったクライアントの通信を表示する", calls.Any(f => f.Hit.what == "WebClient.DownloadString" && f.Hit.kind == CodeKind.Network), calls);
+        Check("DLLの起動設定は書き込みだけを表示する", calls.Count(f => f.Hit.kind == CodeKind.Process) == 1
+            && calls.Any(f => f.Where == "SampleCalls.Set" && f.Hit.what == "ProcessStartInfo.Arguments"), calls);
+        foreach (var name in new[] { "Methods", "Constructors", "Create", "CreateByName", "Dispatch" })
+            Check("DLLの動的呼び出し " + name, calls.Any(f => f.Where == "SampleCalls." + name && f.Hit.kind == CodeKind.Reflection && !f.Attention), calls);
+        Check("DLLの一覧取得と型指定の生成だけでは動的呼び出しにしない", !calls.Any(f => f.Where == "SampleCalls.Ordinary" && f.Hit.kind == CodeKind.Reflection), calls);
         Check("DLL: バイト列からの読み込みだけを強調する", found.Count(f => f.Hit.kind == CodeKind.DynamicCode && f.Hit.strong && f.Where.StartsWith("SampleUnused", StringComparison.Ordinal)) == 1, found);
 
         // 壊したDLLでも例外を外へ出さず、止まらない
@@ -404,7 +441,14 @@ static class Program
         found = One("Packages/a/package.json", "{ \"license\": \"https://example.com\", \"dependencies\": { \"a\": \"1.0.0\" } }");
         Check("説明のURLは取得先にしない", found.Count == 0, found);
         found = One("Assets/csc.rsp", "-define:A\n-analyzer:Assets/x.dll");
-        Check("アナライザーの追加", found.Count == 1 && found[0].Attention, found);
+        Check("アナライザーの追加とシンボルの定義", found.Count == 2 && found.Any(f => f.Attention && f.Hit.what.Contains("Assets/x.dll"))
+            && found.Any(f => !f.Attention && f.Hit.what.Contains("A")), found);
+        found = One("Assets/csc.rsp", "@Assets/extra.txt @\"Assets/My Rules/a.rsp\" @ \"other file.rsp\" \"@Assets/quoted file.txt\"\n" +
+            "/unsafe -unsafe+ /unsafe- /define:A -d:\"B;C\" /d:D\n# /unsafe @ignored\n-unsafeOther");
+        Check("応答ファイルの読み込みだけを強調する", found.Count == 10 && found.All(f => f.Hit.kind == CodeKind.CompilerSettings && f.Trigger == CodeTrigger.OnAdd)
+            && found.Count(f => f.Attention) == 4 && new[] { "Assets/extra.txt", "Assets/My Rules/a.rsp", "other file.rsp", "Assets/quoted file.txt" }
+                .All(path => found.Any(f => f.Attention && f.Hit.what.Contains(path)))
+            && found.Any(f => f.Hit.what.Contains("B;C")), found);
         found = One("Assets/csc.rsp", "-analyzer:\"Assets/My Tools/Check.dll\"");
         Check("空白を含むアナライザーのパスを省略しない", found.Count == 1 && found[0].Hit.what.Contains("Assets/My Tools/Check.dll"), found);
         found = One("Assets/csc.rsp", "-nowarn:0649\n-r:System.Drawing.dll");
@@ -702,3 +746,24 @@ static class Program
 }
 
 class InitializeOnLoadAttribute : Attribute { }
+
+// DLLの解析対象。テストからは実行しない。
+static class SampleCalls
+{
+    public static string Download(System.Net.WebClient client, Uri uri) => client.DownloadString(uri);
+    public static void Set(ProcessStartInfo info, string args) => info.Arguments = args;
+    public static string Read(ProcessStartInfo info) => info.Arguments;
+    public static object Methods(Type type) => type.GetMethods()[0].Invoke(null, null);
+    public static object Constructors(Type type) => type.GetConstructors()[0].Invoke(null);
+    public static object Create(Type type) => Activator.CreateInstance(type);
+    public static object CreateByName(string name) => Activator.CreateInstance("Example", name);
+    public static void Dispatch(dynamic value) => value.Run();
+    public static void Ordinary()
+    {
+        typeof(object).GetMembers();
+        Activator.CreateInstance(typeof(object));
+        Activator.CreateInstance(typeof(List<int>));
+        Activator.CreateInstance("Example", "Example.Tool");
+        Activator.CreateInstance<object>();
+    }
+}
