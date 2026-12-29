@@ -31,6 +31,8 @@ namespace Roseu7.ImportGuard
         {
             public string Summary;
             public List<string> Files;
+            public float Width;
+            public (string Label, float PathTop, float Bottom)[] Rows;
         }
 
         sealed class InspectionView
@@ -53,7 +55,8 @@ namespace Roseu7.ImportGuard
         bool showHelp;
         Vector2 scroll;
         Vector2 approvedScroll;
-        GUIStyle heading, countStyle;
+        [NonSerialized] GUIStyle heading, countStyle;
+        bool proSkin;
 
         [MenuItem("Tools/パッケージの保留")]
         public static void Open()
@@ -172,8 +175,13 @@ namespace Roseu7.ImportGuard
 
         void OnGUI()
         {
-            heading ??= new GUIStyle(EditorStyles.boldLabel) { wordWrap = true };
-            countStyle ??= new GUIStyle(EditorStyles.label) { alignment = TextAnchor.MiddleRight };
+            // EditorStylesから複製した文字色はテーマを切り替えても自動で変わらない。
+            if (heading == null || proSkin != EditorGUIUtility.isProSkin)
+            {
+                proSkin = EditorGUIUtility.isProSkin;
+                heading = new GUIStyle(EditorStyles.boldLabel) { wordWrap = true };
+                countStyle = new GUIStyle(EditorStyles.label) { alignment = TextAnchor.MiddleRight };
+            }
             using (new EditorGUILayout.HorizontalScope(EditorStyles.toolbar))
             {
                 if (GUILayout.Toggle(!showApproved, $"保留中  {batches.Count}", EditorStyles.toolbarButton, GUILayout.Width(104))) showApproved = false;
@@ -278,17 +286,11 @@ namespace Roseu7.ImportGuard
                 EditorGUILayout.HelpBox(string.Join("\n", batch.Rejected.Select(ImportGuard.RejectionText)), MessageType.Warning);
 
             DrawInspection(batch);
+            if (batch.Files.Count > 0) DrawDivider();
             if (batch.Files.Count > 0 && Foldout(batch, "files", $"ファイル一覧（{batch.Files.Count}件）"))
             {
                 var all = expanded.Contains(batch.Dir);
-                foreach (var rel in all ? view.Files : view.Files.Take(CollapsedFileCount))
-                {
-                    var name = rel.Substring(rel.LastIndexOf('/') + 1);
-                    var label = batch.KnownReasons.TryGetValue(rel, out var reason) ? $"{name}　（{reason}）" : name;
-                    EditorGUILayout.LabelField(label, EditorStyles.wordWrappedLabel);
-                    var height = EditorStyles.wordWrappedMiniLabel.CalcHeight(new GUIContent(rel), Mathf.Max(100, position.width - 52));
-                    EditorGUILayout.SelectableLabel(rel, EditorStyles.wordWrappedMiniLabel, GUILayout.Height(height));
-                }
+                DrawFiles(batch, view, all ? view.Files.Count : Mathf.Min(view.Files.Count, CollapsedFileCount));
                 if (batch.Files.Count > CollapsedFileCount && GUILayout.Button(all ? $"先頭{CollapsedFileCount}件のみ表示" : $"残り{batch.Files.Count - CollapsedFileCount}件を表示", EditorStyles.miniButton, GUILayout.Width(140)))
                 {
                     if (!expanded.Remove(batch.Dir)) expanded.Add(batch.Dir);
@@ -299,7 +301,7 @@ namespace Roseu7.ImportGuard
             // 検出なし以外（検出・検査エラー・起動失敗）はすべて赤で目立たせる
             if (hasScan) EditorGUILayout.HelpBox(scan.Text, scan.Clean ? MessageType.None : MessageType.Error);
 
-            GUILayout.Space(6);
+            DrawDivider();
             // 確かめる操作を左、決める操作を右に分けて、追加と削除を押し間違えないようにする
             using (new EditorGUILayout.HorizontalScope())
             {
@@ -349,10 +351,52 @@ namespace Roseu7.ImportGuard
             }
         }
 
+        void DrawFiles(ImportGuard.Batch batch, BatchView view, int count)
+        {
+            // 大量のファイルを展開しても、折り返し位置の計算は幅が変わったときだけ行う。
+            var width = Mathf.Max(100, position.width - 52);
+            if (view.Width != width || view.Rows == null || view.Rows.Length < count)
+            {
+                view.Width = width;
+                view.Rows = new (string, float, float)[count];
+                var bottom = 0f;
+                for (var i = 0; i < count; i++)
+                {
+                    var rel = view.Files[i];
+                    var name = rel.Substring(rel.LastIndexOf('/') + 1);
+                    var label = batch.KnownReasons.TryGetValue(rel, out var reason) ? $"{name}　（{reason}）" : name;
+                    var pathTop = bottom + EditorStyles.wordWrappedLabel.CalcHeight(new GUIContent(label), width) + 2;
+                    bottom = pathTop + EditorStyles.wordWrappedMiniLabel.CalcHeight(new GUIContent(rel), width) + 6;
+                    view.Rows[i] = (label, pathTop, bottom);
+                }
+            }
+            var area = EditorGUILayout.GetControlRect(false, view.Rows[count - 1].Bottom);
+            var top = 0f;
+            for (var i = 0; i < count; i++)
+            {
+                var (label, pathTop, bottom) = view.Rows[i];
+                if (Event.current.type == EventType.Repaint && area.y + bottom >= scroll.y && area.y + top <= scroll.y + position.height)
+                    EditorGUI.LabelField(new Rect(area.x, area.y + top, area.width, pathTop - top - 2), label, EditorStyles.wordWrappedLabel);
+                // スクロールでテキスト選択の対象が別の行に移らないよう、コントロールの順序は固定する。
+                EditorGUI.SelectableLabel(new Rect(area.x, area.y + pathTop, area.width, bottom - pathTop - 6), view.Files[i], EditorStyles.wordWrappedMiniLabel);
+                top = bottom;
+            }
+        }
+
+        static void DrawDivider()
+        {
+            var line = EditorGUILayout.GetControlRect(false, 6);
+            if (Event.current.type != EventType.Repaint) return;
+            var scale = EditorGUIUtility.pixelsPerPoint;
+            line.y = Mathf.Floor(line.center.y * scale) / scale;
+            line.height = 1f / scale;
+            EditorGUI.DrawRect(line, EditorGUIUtility.isProSkin ? new Color(1, 1, 1, 0.16f) : new Color(0, 0, 0, 0.22f));
+        }
+
         void DrawInspection(ImportGuard.Batch batch)
         {
             if (!inspections.TryGetValue(batch.Dir, out var inspection)) return;
-            GUILayout.Space(4);
+            DrawDivider();
             if (!inspection.Task.IsCompleted)
             {
                 EditorGUILayout.LabelField("静的解析中…", EditorStyles.boldLabel);
@@ -557,7 +601,10 @@ namespace Roseu7.ImportGuard
                 var dialog = CreateInstance<Confirmation>();
                 dialog.titleContent = new GUIContent(title);
                 const float width = 540;
-                var height = EditorStyles.wordWrappedLabel.CalcHeight(new GUIContent(question + "\n" + message), width - 60);
+                const int headingSize = 16;
+                var headingStyle = new GUIStyle(EditorStyles.wordWrappedLabel) { fontSize = headingSize };
+                var height = headingStyle.CalcHeight(new GUIContent(question), width - 60)
+                    + EditorStyles.wordWrappedLabel.CalcHeight(new GUIContent(message), width - 60);
                 var size = new Vector2(width, Mathf.Clamp(height + 90, 160, 520));
                 var center = focusedWindow != null ? focusedWindow.position.center : EditorGUIUtility.GetMainWindowPosition().center;
                 dialog.minSize = new Vector2(420, 150);
@@ -571,9 +618,11 @@ namespace Roseu7.ImportGuard
                 root.Add(body);
                 // パッケージ名とパスに含まれるタグは装飾として解釈しない。
                 var heading = new Label(question) { enableRichText = false };
-                heading.style.unityFontStyleAndWeight = FontStyle.Bold;
+                // Unity 2022.3では見出しを太字にすると、本文でも同じ日本語の文字だけが太くなる。
+                heading.style.unityFontStyleAndWeight = FontStyle.Normal;
+                heading.style.fontSize = headingSize;
                 heading.style.whiteSpace = WhiteSpace.Normal;
-                heading.style.marginBottom = 8;
+                heading.style.marginBottom = 12;
                 body.Add(heading);
                 body.Add(new Label(message) { enableRichText = false, style = { whiteSpace = WhiteSpace.Normal } });
 
