@@ -1118,31 +1118,111 @@ namespace Roseu7.ImportGuard
                 member.receivers.Add(new ReceiverUse { owner = src.Owner, source = src.Name, method = t[i].Text, line = t[i].Line, element = element });
             }
 
-            // アセットを読み込んだり値を作ったりすると、その型のOnEnableなどがその場で動く
-            void Loads(int i, HashSet<string> refs, bool loader)
+            string ExpandedName(int start, int last)
+            {
+                var name = QualifiedName(start, last);
+                if (name.StartsWith("global.", StringComparison.Ordinal)) return name.Substring(7);
+                return aliases.TryGetValue(t[start].Text, out var alias) ? alias + name.Substring(t[start].Text.Length) : name;
+            }
+
+            bool MatchesType(int i, string owner)
+            {
+                if (At(i).Kind != 'i') return false;
+                var name = ExpandedName(NameStart(i), i);
+                return name == LastPart(owner) || CodeRules.MatchesOwner(name, owner);
+            }
+
+            // 型定義には型引数を含めない。外側の型だけを生成対象とし、名前空間は照合まで残す。
+            string TypeArgument(int start, out int end)
+            {
+                end = DottedEnd(start);
+                if (end == start) return "";
+                var name = ExpandedName(start, end - 1);
+                if (At(end).Is("<"))
+                {
+                    int depth = 0;
+                    do
+                    {
+                        var token = At(end++);
+                        if (token.Is("<")) depth++;
+                        else if (token.Is(">")) depth--;
+                        else if (end > t.Count || token.Is(";") || token.Is("{") || token.Is("}")) return "";
+                        if (depth > MaxDepth) throw new InspectionLimitException("入れ子の深さ");
+                    } while (depth > 0);
+                }
+                return name;
+            }
+
+            int XmlConstructor(int i)
+            {
+                int ctor;
+                if (At(i).Is(")")) ctor = Opening(i) - 1;
+                else
+                {
+                    var slot = Slot(i);
+                    if (slot < 0 || !At(slot + 1).Is("=") || !At(slot + 2).IsWord("new")) return -1;
+                    ctor = DottedEnd(slot + 3) - 1;
+                }
+                return MatchesType(ctor, CodeRules.XmlSerializer) && IsNew(ctor) ? ctor : -1;
+            }
+
+            void Loads(int i, HashSet<string> refs, bool loader, CodeRules.TypeUse use)
             {
                 var type = "";
                 var open = i + 1;
                 if (At(open).Is("<"))
                 {
-                    var argument = Dotted(open + 1, out var end);
-                    if (argument.Length == 0 || !At(end).Is(">")) return;
-                    type = Resolve(LastPart(argument));
+                    type = TypeArgument(open + 1, out var end);
+                    if (type.Length == 0 || !At(end).Is(">")) return;
                     open = end + 1;
                 }
                 if (!At(open).Is("(")) return;
                 // あとから行うキャストは、読み込みそのものを絞らない
                 var close = Close(open, t.Count);
                 for (var k = open + 1; k < close && type.Length == 0; k++)
-                    if (At(k).IsWord("typeof") && At(k + 1).Is("(")) type = Resolve(At(Close(k + 1, close) - 1).Text);
-                if (loader || type.Length > 0) AddRef(refs, "@" + type);
+                    if (At(k).IsWord("typeof") && At(k + 1).Is("("))
+                    {
+                        var candidate = TypeArgument(k + 2, out var end);
+                        if (end == Close(k + 1, close)) type = candidate;
+                    }
+                if (use == CodeRules.TypeUse.Load)
+                {
+                    if (loader || type.Length > 0) AddRef(refs, "@" + type);
+                }
+                else if (type.Length > 0) AddRef(refs, type + (use == CodeRules.TypeUse.Initialize ? ":.cctor" : ":.ctor"));
+            }
+
+            string MessageName(int start, out int end)
+            {
+                end = start + 1;
+                if (At(start).Kind == 's') return At(start).Text;
+                if (!At(start).IsWord("nameof") || !At(start + 1).Is("(")) return null;
+                end = Closing(start + 1) + 1;
+                return At(end - 2).Text;
             }
 
             // GetMethod("Run")のように名前を文字列で渡す呼び出しも、呼び出し先としてたどる
-            void Named(int i, HashSet<string> refs)
+            void Named(int i, HashSet<string> refs, CodeMember member)
             {
                 var type = "";
                 var close = Close(i + 1, t.Count);
+                if (CodeRules.IsMessage(t[i].Text))
+                {
+                    // メッセージ名は第1引数だけ。変数の初期値は候補に残すが、呼び出し時の値は確定できない。
+                    var first = i + 2;
+                    if (first >= close) return;
+                    var candidate = MessageName(first, out var end);
+                    if (candidate == null || end != close && !At(end).Is(","))
+                    {
+                        member.hits.Add(new CodeHit { kind = CodeKind.Reflection, what = t[i].Text, line = t[i].Line, reviewOnAdd = true });
+                        var slot = Slot(first);
+                        if (slot < 0 || !At(slot + 1).Is("=")) return;
+                        candidate = MessageName(slot + 2, out end);
+                        if (!At(end).Is(";")) return;
+                    }
+                    if (!string.IsNullOrEmpty(candidate) && candidate.Length <= 512) AddRef(refs, "\"" + candidate);
+                    return;
+                }
                 if (At(i - 1).Is(".") && At(i - 2).Is(")") && Opening(i - 2) > 0 && At(Opening(i - 2) - 1).IsWord("typeof")) type = Resolve(At(i - 3).Text);
                 for (var k = i + 2; k < close; k++)
                 {
@@ -1201,31 +1281,43 @@ namespace Roseu7.ImportGuard
                 if (name == "ServerCertificateValidationCallback" || name == "ServerCertificateCustomValidationCallback")
                     member.hits.Add(new CodeHit { kind = CodeKind.Network, what = "通信相手の証明書の確認を変える", line = line, strong = true });
                 var role = t[i].Usage;
-                if ((role & Role.Invoker) != 0 && At(i + 1).Is("(")) Named(i, refs);
+                if ((role & Role.Invoker) != 0 && At(i + 1).Is("(")) Named(i, refs, member);
                 // Atは参照するたびに構文の照合量を消費する。名前の分類で短絡する前に、
                 // この位置で従来どおり直前の記号と、必要な場合はその前の型名まで照合する。
                 var receiver = At(i - 1).Is(".") ? At(i - 2).Text : "";
                 var loader = (role & Role.Loader) != 0 || CallGraph.IsResourceLoad(receiver, name);
-                if (loader || (role & Role.Maker) != 0) Loads(i, refs, loader);
+                if (loader || (role & Role.Maker) != 0) Loads(i, refs, loader, CodeRules.TypeUse.Load);
+                else if (CodeRules.TypedCalls.TryGetValue(name, out var call))
+                {
+                    if (afterDot ? MatchesType(i - 2, call.Owner) : staticTypes.Contains(call.Owner))
+                        Loads(i, refs, false, call.Use);
+                    else if (name == "Deserialize" && afterDot && At(i + 1).Is("("))
+                    {
+                        // XMLの対象型はDeserializeではなく、シリアライザーの生成時に渡される。
+                        var ctor = XmlConstructor(i - 2);
+                        if (ctor >= 0) Loads(ctor, refs, false, CodeRules.TypeUse.Construct);
+                    }
+                }
                 if (name == "Combine" && At(i + 1).Is("("))
                 {
                     // 分けて書いたパスをつないでから見る
                     var parts = Enumerable.Range(i + 2, Math.Max(0, Close(i + 1, t.Count) - i - 2)).Where(k => t[k].Kind == 's').Select(k => t[k].Text).ToList();
                     if (parts.Count > 1) report.Collect(member.hits, CodeRules.TextHits("/" + string.Join("/", parts), line).Where(h => h.kind != CodeKind.Host));
                 }
-                if (afterDot && At(i + 1).Is("(") && !At(i + 2).Is(")") && At(i + 2).Kind != 's' && !At(i + 2).IsWord("nameof") && !At(i + 2).IsWord("typeof")
-                    && (name == "GetMethod" || name == "InvokeMember" || name == "GetType" && At(i - 2).IsWord("Type")))
-                    member.hits.Add(new CodeHit { kind = CodeKind.Reflection, what = name, line = line });
+                if (afterDot && (name == "GetMethod" || name == "InvokeMember" || name == "GetType" && At(i - 2).IsWord("Type"))
+                    && At(i + 1).Is("(") && !At(i + 2).Is(")") && !At(i + 2).IsWord("typeof")
+                    && (MessageName(i + 2, out var next) == null || !At(next).Is(",") && !At(next).Is(")")))
+                    member.hits.Add(new CodeHit { kind = CodeKind.Reflection, what = name, line = line, reviewOnAdd = true });
                 if ((dynamicSlots.Count > 0 || afterDot && At(i - 2).Is(")")) && At(i + 1).Is("("))
                 {
                     var target = afterDot ? i - 2 : i;
                     var open = At(target).Is(")") ? Opening(target) : -1;
                     if (dynamicSlots.Count > 0 && dynamicSlots.Contains(Slot(target)) ||
                         open >= 0 && At(open + 1).Is("(") && At(open + 2).IsWord("dynamic") && At(open + 3).Is(")"))
-                        member.hits.Add(new CodeHit { kind = CodeKind.Reflection, what = afterDot ? "dynamic." + name : "dynamicの呼び出し", line = line });
+                        member.hits.Add(new CodeHit { kind = CodeKind.Reflection, what = afterDot ? "dynamic." + name : "dynamicの呼び出し", line = line, reviewOnAdd = true });
                 }
                 if (name == "Invoke" && afterDot && At(i + 1).Is("(") && ReflectedMethod(i - 2) is string lookup)
-                    member.hits.Add(new CodeHit { kind = CodeKind.Reflection, what = lookup + " → Invoke", line = line });
+                    member.hits.Add(new CodeHit { kind = CodeKind.Reflection, what = lookup + " → Invoke", line = line, reviewOnAdd = true });
 
                 // using staticした型のメソッドは、型の名前なしで呼べる
                 if (!afterDot && At(i + 1).Is("("))
@@ -1289,7 +1381,7 @@ namespace Roseu7.ImportGuard
                     var end = At(open).Is("(") ? Close(open, t.Count) : open;
                     if (Enumerable.Range(open, end - open).Any(k => t[k].IsWord("FileAccess") && At(k + 1).Is(".") && At(k + 2).IsWord("Read") && !At(k + 3).Is("|"))) return; // 読むだけ
                 }
-                var strong = api.Kind == CodeKind.Credentials || api.Kind == CodeKind.Startup;
+                var strong = api.AlwaysReview(used);
                 string path = null;
                 if (api.Kind == CodeKind.FileWrite)
                 {

@@ -283,7 +283,7 @@ namespace Roseu7.ImportGuard
             if (batch.Failed.Count > 0)
                 EditorGUILayout.HelpBox("保留に失敗した項目があります。\n" + string.Join("\n", batch.Failed), MessageType.Error);
             if (batch.Rejected.Count > 0)
-                EditorGUILayout.HelpBox(string.Join("\n", batch.Rejected.Select(ImportGuard.RejectionText)), MessageType.Warning);
+                EditorGUILayout.HelpBox(string.Join("\n", batch.Rejected.Select(PackagePath.RejectionText)), MessageType.Warning);
 
             DrawInspection(batch);
             if (batch.Files.Count > 0) DrawDivider();

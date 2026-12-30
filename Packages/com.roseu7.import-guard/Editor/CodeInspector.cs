@@ -26,6 +26,8 @@ namespace Roseu7.ImportGuard
         public int line;
         /// <summary>ふつうのツールではあまり使わず、動くきっかけにかかわらず確かめてほしいもの</summary>
         public bool strong;
+        /// <summary>追加時に自動で動く場合に限り、呼び出し先の確認を促す。</summary>
+        public bool reviewOnAdd;
         /// <summary>書き出し先が文字列でそのまま書かれているときの値</summary>
         [NonSerialized] internal string target;
     }
@@ -180,7 +182,7 @@ namespace Roseu7.ImportGuard
     public static class CodeInspector
     {
         // 規則や結果の形を変えたら上げる。保存済みの古い結果を使い回さないようにするため
-        public const int Version = 12;
+        public const int Version = 14;
         internal const int MaxBytes = 128 * 1024 * 1024;
         // 字句に分けると元の100倍ほどのメモリを使うので、並列で読んでもUnityごと落ちない大きさまでにする
         internal const int MaxTextBytes = 4 * 1024 * 1024;
@@ -333,7 +335,7 @@ namespace Roseu7.ImportGuard
                         var api = CodeRules.Find(value.valueType.Substring(0, dot), type, use.method);
                         if (api?.Members == null) continue;
                         yield return new CodeHit { kind = api.Kind, what = type + "." + use.method, line = use.line,
-                            strong = api.Kind == CodeKind.Credentials || api.Kind == CodeKind.Startup };
+                            strong = api.AlwaysReview(use.method) };
                     }
                 }
             }
@@ -351,7 +353,8 @@ namespace Roseu7.ImportGuard
                         File = file, Hit = hit, Trigger = trigger,
                         Route = string.IsNullOrEmpty(route) ? null : route, // JSONから戻すとnullが空文字になる
                         Where = location ??= string.IsNullOrEmpty(member.type) ? "" : CallGraph.Display(member),
-                        Attention = hit.strong || (trigger == CodeTrigger.OnAdd || uncertain) && hit.kind <= CodeKind.CodeWrite,
+                        Attention = hit.strong || (trigger == CodeTrigger.OnAdd || uncertain) && hit.kind <= CodeKind.CodeWrite
+                            || trigger == CodeTrigger.OnAdd && hit.reviewOnAdd,
                         Ambiguous = trigger != CodeTrigger.OnAdd && hit.kind <= CodeKind.CodeWrite && graph.Ambiguous.Contains(member),
                     });
             }
@@ -1055,6 +1058,23 @@ namespace Roseu7.ImportGuard
     /// <summary>スクリプトとDLLで共通の規則</summary>
     static class CodeRules
     {
+        public enum TypeUse { Initialize, Construct, Load }
+
+        // 型引数を参照するだけのAPIと区別するため、メソッド名と宣言元を組にして照合する。
+        public static readonly Dictionary<string, (string Owner, TypeUse Use)> TypedCalls = new Dictionary<string, (string, TypeUse)>
+        {
+            ["FromJson"] = ("UnityEngine.JsonUtility", TypeUse.Initialize),
+            ["RunClassConstructor"] = ("System.Runtime.CompilerServices.RuntimeHelpers", TypeUse.Initialize),
+            ["DeserializeObject"] = ("Newtonsoft.Json.JsonConvert", TypeUse.Construct),
+            ["Deserialize"] = ("System.Text.Json.JsonSerializer", TypeUse.Construct),
+            ["LoadAssetAsync"] = ("UnityEngine.AddressableAssets.Addressables", TypeUse.Load),
+        };
+
+        public const string XmlSerializer = "System.Xml.Serialization.XmlSerializer";
+
+        public static bool MatchesOwner(string name, string owner) => name == owner ||
+            owner == "UnityEngine.AddressableAssets.Addressables" && name == "UnityEngine.Addressables.Addressables";
+
         public sealed class Api
         {
             public string Namespace;
@@ -1063,6 +1083,8 @@ namespace Roseu7.ImportGuard
             public HashSet<string> Members;
             public HashSet<string> Except;
             public bool Matches(string member) => (Members == null || Members.Contains(member)) && (Except == null || !Except.Contains(member));
+            public bool AlwaysReview(string member) => Kind is CodeKind.Credentials or CodeKind.Startup
+                || Kind == CodeKind.NativeCode && member == "GetDelegateForFunctionPointer";
         }
 
         public static readonly Dictionary<string, List<Api>> ApiByType = new Dictionary<string, List<Api>>();
@@ -1193,8 +1215,15 @@ namespace Roseu7.ImportGuard
 
         public static bool IsDangerousNative(string function) => DangerousNative.IsMatch(function);
 
+        // ネイティブDLLのインポート表にも頻出するため、動的な関数の取得はマネージド側の宣言で強調する。
+        static bool DynamicImport(string function) => function is "LoadLibrary" or "LoadLibraryA" or "LoadLibraryW"
+            or "LoadLibraryEx" or "LoadLibraryExA" or "LoadLibraryExW" or "GetProcAddress";
+
         public static CodeHit NativeHit(string library, string function, int line) =>
-            new CodeHit { kind = CodeKind.NativeCode, what = string.IsNullOrEmpty(function) ? library : $"{library}の{function}", line = line, strong = IsDangerousNative(function) };
+            new CodeHit { kind = CodeKind.NativeCode, what = string.IsNullOrEmpty(function) ? library : $"{library}の{function}", line = line,
+                strong = IsDangerousNative(function) || DynamicImport(function) };
+
+        public static bool IsMessage(string name) => name is "SendMessage" or "SendMessageUpwards" or "BroadcastMessage";
 
         [Flags]
         enum Candidate : byte { Credential = 1, Start = 2, GuardFile = 4, Command = 8, Hidden = 16, Host = 32, All = 63 }

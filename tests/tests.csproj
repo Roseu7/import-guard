@@ -7,6 +7,7 @@
     <NoWarn>CA1416;SYSLIB0014;SYSLIB0018</NoWarn>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../Packages/com.roseu7.import-guard/Editor/PackagePath.cs" />
     <Compile Include="../Packages/com.roseu7.import-guard/Editor/CodeInspector.cs" />
     <Compile Include="../Packages/com.roseu7.import-guard/Editor/ScriptReader.cs" />
     <Compile Include="../Packages/com.roseu7.import-guard/Editor/AssemblyReader.cs" />

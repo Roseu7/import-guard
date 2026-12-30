@@ -13,6 +13,12 @@ static class SampleLoad
 {
     static SampleLoad()
     {
+        System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof(SampleSettings).TypeHandle);
+        System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof(SampleGenericSettings<int>).TypeHandle);
+        _ = System.Text.Json.JsonSerializer.Deserialize<SampleJsonPalette<List<SampleShade>>>("{}");
+        var xml = new System.Xml.Serialization.XmlSerializer(typeof(SampleXmlPalette));
+        _ = new System.Xml.Serialization.XmlSerializer(typeof(SampleShade));
+        _ = xml.Deserialize(TextReader.Null);
         SampleCalled.Go();
         _ = new SampleRead()[0];
         new SampleWrite()[0] = 1;
@@ -32,6 +38,16 @@ static class SampleLoad
         Console.WriteLine("" + new SamplePrinted() + new SampleFinalized());
         Console.WriteLine(string.Concat("https://disc", sample.ToString(), "ord.com/api/", "webhooks/1"));
     }
+}
+
+class SampleGenericSettings<T> { static SampleGenericSettings() { _ = Environment.MachineName; } }
+class SampleJsonPalette<T> { static SampleJsonPalette() { _ = Environment.MachineName; } }
+public class SampleXmlPalette { static SampleXmlPalette() { _ = Environment.MachineName; } }
+public class SampleShade { static SampleShade() { _ = Environment.UserName; } }
+
+static class SampleSettings
+{
+    static SampleSettings() => Console.WriteLine(Environment.MachineName);
 }
 
 class SampleRead

@@ -1,7 +1,7 @@
 {
   "name": "com.roseu7.import-guard",
   "displayName": "Import Guard",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "unity": "2022.3",
   "description": ".unitypackageのスクリプトやDLLをコンパイル前に保留します。静的解析で処理の内容と実行タイミングの目安を確認してから、パッケージごとに追加できます。",
   "author": {

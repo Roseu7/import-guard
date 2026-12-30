@@ -31,8 +31,10 @@ static class Program
             foreach (var path in args) Show(path);
             return 0;
         }
+        PackagePaths();
         Scripts();
         ClientAndReflectionCalls();
+        TypedCalls();
         Ordinary();
         Dll();
         Others();
@@ -78,6 +80,59 @@ static class Program
     static string OnLoad(string body, string usings = "using System.Diagnostics;") =>
         $"using UnityEditor; {usings} [InitializeOnLoad] static class A {{ static A() {{ {body} }} }}";
 
+    static void PackagePaths()
+    {
+        var root = Path.GetFullPath("Project");
+        var none = new List<CodeFinding>();
+        foreach (var path in new[] { "Assets/素材 01/色.mat", "Assets/Editor/Example.cs", "Packages/manifest.json" })
+            Check("通常の相対パスを維持する " + path, PackagePath.Normalize(root, path) == path, none);
+        foreach (var path in new[] { "", "../Outside.txt", "Assets/Note.meta. ", Path.Combine(root, "Note.txt"),
+                     "Assets/Name:Part.txt", "Assets/Art:01/Note.txt", "\tAssets/Note.txt", "Assets/Note.txt\u0000", "Assets/Note.txt\t" })
+            Check("不正な書き込み先を除外する " + System.Text.Json.JsonSerializer.Serialize(path), PackagePath.Normalize(root, path) == null, none);
+    }
+
+    static void TypedCalls()
+    {
+        const string models = @"using System;
+            namespace Colors { class Palette<T> { static Palette() { _ = new System.Net.Http.HttpClient(); } } }
+            namespace Other { class Palette<T> { static Palette() { _ = Environment.UserName; } } }
+            class Shade { static Shade() { _ = Environment.UserName; } }";
+        const string imports = "using UnityEngine; using System.Runtime.CompilerServices; using System.Xml.Serialization; using C = Colors; using static Newtonsoft.Json.JsonConvert;";
+        foreach (var body in new[] {
+            "JsonUtility.FromJson<Colors.Palette<int>>(text);",
+            "RuntimeHelpers.RunClassConstructor(typeof(Colors.Palette<int>).TypeHandle);",
+            "JsonUtility.FromJson(text, typeof(global::Colors.Palette<Shade>));",
+            "DeserializeObject<C.Palette<Shade>>(text);",
+            "Newtonsoft.Json.JsonConvert.DeserializeObject<Colors.Palette<System.Collections.Generic.List<Shade>>>(text);",
+            "System.Text.Json.JsonSerializer.Deserialize<Colors.Palette<Shade>>(text);",
+            "new System.Xml.Serialization.XmlSerializer(typeof(Colors.Palette<Shade>)).Deserialize(reader);",
+            "var xml = new XmlSerializer(typeof(Colors.Palette<int>)); xml.Deserialize(reader);",
+            "UnityEngine.AddressableAssets.Addressables.LoadAssetAsync<Colors.Palette<int>>(key);",
+            "UnityEngine.Addressables.Addressables.LoadAssetAsync<Colors.Palette<int>>(key);"
+        })
+        {
+            var found = Run(OnLoad(body, imports), models);
+            Check("生成する型だけを初期化 " + body,
+                found.Any(f => f.Hit.kind == CodeKind.Network && f.Trigger == CodeTrigger.OnAdd && f.Attention)
+                && !found.Any(f => f.Hit.what == "Environment.UserName" && f.Trigger == CodeTrigger.OnAdd), found);
+        }
+        const string plain = @"using System;
+            namespace Colors { class Palette { static Palette() { _ = Environment.MachineName; } } }
+            namespace Other { class Palette { static Palette() { _ = Environment.UserName; } } }";
+        foreach (var body in new[] { "JsonUtility.FromJson<Colors.Palette>(text);",
+            "RuntimeHelpers.RunClassConstructor(typeof(Colors.Palette).TypeHandle);" })
+        {
+            var found = Run(OnLoad(body, imports), plain);
+            Check("同名の型は名前空間で区別 " + body,
+                found.Any(f => f.Hit.what == "Environment.MachineName" && f.Trigger == CodeTrigger.OnAdd)
+                && !found.Any(f => f.Hit.what == "Environment.UserName" && f.Trigger == CodeTrigger.OnAdd), found);
+        }
+        var unused = Run(OnLoad(@"_ = typeof(Colors.Palette<int>); _ = new XmlSerializer(typeof(Colors.Palette<int>));
+            Other.JsonSerializer.Deserialize<Colors.Palette<int>>(text); Inspect<Colors.Palette<int>>();", imports), models);
+        Check("型の参照、XMLの準備、別のAPIでは初期化しない",
+            !unused.Any(f => f.Trigger == CodeTrigger.OnAdd && (f.Attention || f.Hit.kind == CodeKind.Identity)), unused);
+    }
+
     static void ClientAndReflectionCalls()
     {
         const string imports = "using System; using System.Net; using System.Reflection; using System.Linq;";
@@ -95,16 +150,47 @@ static class Program
         foreach (var body in new[] { "var m = typeof(A).GetMethods()[0]; m.Invoke(null, null);",
                      "var list = typeof(A).GetMethods(); foreach (var m in list) m.Invoke(null, null);",
                      "typeof(A).GetMembers().OfType<MethodInfo>().First().Invoke(null, null);",
-                     "typeof(A).GetConstructors()[0].Invoke(null);", "MethodBase m = Find(); m.Invoke(null, null);",
-                     "Activator.CreateInstance(t);", "Activator.CreateInstance(\"Example\", name);",
+                     "typeof(A).GetConstructors()[0].Invoke(null);", "Type.GetType(typeName).GetMethod(methodName);",
+                     "Type.GetType(\"Panel.\" + key);", "typeof(A).GetMethod(name).Invoke(null, null);",
                      "dynamic d = Get(); d.Run();", "dynamic d = Get(); d();", "((dynamic)obj).Run();" })
         {
             var found = Run(OnLoad(body, imports));
-            Check("実行時に決まる呼び出しは通常表示 " + body, found.Any(f => f.Hit.kind == CodeKind.Reflection && f.Trigger == CodeTrigger.OnAdd)
-                && !found.Any(f => f.Attention), found);
+            Check("追加時に呼び出し先が決まる処理を強調する " + body,
+                found.Any(f => f.Hit.kind == CodeKind.Reflection && f.Trigger == CodeTrigger.OnAdd && f.Attention), found);
+        }
+        foreach (var body in new[] { "MethodBase m = Find(); m.Invoke(null, null);", "Activator.CreateInstance(t);", "Activator.CreateInstance(\"Example\", name);" })
+        {
+            var found = Run(OnLoad(body, imports));
+            Check("型やメソッドの参照だけなら通常表示 " + body,
+                found.Any(f => f.Hit.kind == CodeKind.Reflection && f.Trigger == CodeTrigger.OnAdd) && !found.Any(f => f.Attention), found);
         }
         var ordinary = Run(OnLoad("var names = typeof(A).GetMembers(); Action action = Get(); action.Invoke(); dynamic unused = null; Activator.CreateInstance<object>(); var a = typeof(A).GetMethod(\"Go\").CreateDelegate<Action>(); a.Invoke();", imports));
         Check("一覧取得、通常のデリゲート、型指定の生成だけでは動的呼び出しにしない", !ordinary.Any(f => f.Hit.kind == CodeKind.Reflection || f.Attention), ordinary);
+        Quiet("メニューからの動的な呼び出しは通常表示", "class Tool { [MenuItem(\"Test\")] static void Open() { dynamic item = Get(); item.Show(); } }");
+
+        const string model = "using System; class Model { static Model() { var label = Environment.MachineName; } public Model() { var value = Environment.UserName; } }";
+        foreach (var body in new[] { "JsonUtility.FromJson<Model>(text);", "JsonUtility.FromJson(text, typeof(Model));",
+                     "RuntimeHelpers.RunClassConstructor(typeof(Model).TypeHandle);" })
+        {
+            var found = Run(OnLoad(body, "using UnityEngine; using System.Runtime.CompilerServices;"), model);
+            Check("型初期化とインスタンス生成の区別 " + body,
+                found.Any(f => f.Hit.what == "Environment.MachineName" && f.Trigger == CodeTrigger.OnAdd)
+                && !found.Any(f => f.Hit.what == "Environment.UserName" && f.Trigger == CodeTrigger.OnAdd), found);
+        }
+        var messages = Run(OnLoad("var message = nameof(Refresh); target.SendMessage(message);"),
+            "using System; class Panel { void Refresh() { var label = Environment.MachineName; } }");
+        Check("変数からメッセージの候補を追う", messages.Any(f => f.Hit.kind == CodeKind.Identity && f.Trigger == CodeTrigger.OnAdd), messages);
+        var unknown = Run(OnLoad("target.SendMessage(GetName(), \"Refresh\");"), "using System; class Panel { void Refresh() { var label = Environment.MachineName; } }");
+        Check("送信先不明のメッセージを強調し、第2引数を宛先にしない",
+            unknown.Any(f => f.Hit.what == "SendMessage" && f.Attention)
+            && !unknown.Any(f => f.Hit.kind == CodeKind.Identity && f.Trigger == CodeTrigger.OnAdd), unknown);
+        Quiet("固定メッセージは通常表示", OnLoad("target.SendMessage(nameof(Refresh));"));
+        Quiet("メニュー操作時のメッセージは通常表示", "class A { [MenuItem(\"Test\")] static void Open() { target.SendMessage(methodName); } }");
+        foreach (var name in new[] { "LoadLibrary", "LoadLibraryW", "LoadLibraryExA", "GetProcAddress" })
+            Check("ネイティブ関数の取得を強調 " + name, CodeRules.NativeHit("Sample", name, 0).strong, ordinary);
+        Check("通常のネイティブ関数は通常表示", !CodeRules.NativeHit("Sample", "GetVersion", 0).strong, ordinary);
+        Strong("関数ポインターからの変換を強調", CodeKind.NativeCode,
+            "using System.Runtime.InteropServices; class A { void Bind() { var fn = Marshal.GetDelegateForFunctionPointer<Callback>(ptr); } }");
     }
 
     static void Scripts()
@@ -327,6 +413,11 @@ static class Program
         void Is(string name, CodeKind kind, CodeTrigger trigger, string where) =>
             Check("DLL: " + name, found.Any(f => f.Hit.kind == kind && f.Trigger == trigger && f.Where.StartsWith(where, StringComparison.Ordinal)), found.Where(f => f.Where.StartsWith("Sample", StringComparison.Ordinal)).ToList());
         Is("型の初期化からの呼び出し", CodeKind.Process, CodeTrigger.OnAdd, "SampleCalled.Go");
+        Is("型ハンドルによる初期化", CodeKind.Identity, CodeTrigger.OnAdd, "SampleSettings");
+        Is("ジェネリック型の初期化", CodeKind.Identity, CodeTrigger.OnAdd, "SampleGenericSettings");
+        Is("JSONの型引数の初期化", CodeKind.Identity, CodeTrigger.OnAdd, "SampleJsonPalette");
+        Is("XMLの対象型の初期化", CodeKind.Identity, CodeTrigger.OnAdd, "SampleXmlPalette");
+        Is("型引数やXMLの準備だけでは初期化しない", CodeKind.Identity, CodeTrigger.Unknown, "SampleShade");
         Is("ラムダ式", CodeKind.Network, CodeTrigger.OnAdd, "SampleLoad");
         Is("イテレータ", CodeKind.Registry, CodeTrigger.OnAdd, "SampleCalled.Iterate");
         Is("非同期メソッド", CodeKind.Credentials, CodeTrigger.OnAdd, "SampleCalled.Wait");

@@ -240,9 +240,8 @@ namespace Roseu7.ImportGuard
                         }
                         raw = line.ToString();
                     }
-                    // 本体の書き込み先が.metaの項目だけを除外する。通常の付随ファイルasset.metaは残す。
-                    var assetPath = IsMetaPath(raw) ? null : NormalizeInProject(raw.Trim());
-                    if (assetPath == null || IsMetaPath(assetPath))
+                    var assetPath = PackagePath.Normalize(ProjectRoot, raw);
+                    if (assetPath == null)
                     {
                         // プロジェクト外を指す項目も、保留先からはみ出すので移さない。
                         if (!rejected.Contains(raw)) rejected.Add(raw);
@@ -351,7 +350,7 @@ namespace Roseu7.ImportGuard
                 : $"[Import Guard] 「{name}」に保留できなかった項目があります。メニュー「{MenuPath}」で確かめてください。");
             foreach (var p in moved.Keys) log.Append("\n").Append(p);
             if (rejected.Count > 0 || failed.Count > 0)
-                Debug.LogError(log + "\n" + string.Join("\n", rejected.Select(RejectionText).Concat(failed)));
+                Debug.LogError(log + "\n" + string.Join("\n", rejected.Select(PackagePath.RejectionText).Concat(failed)));
             else
                 Debug.LogWarning(log.ToString());
             SessionState.SetBool(PendingWindowKey, true);
@@ -470,12 +469,6 @@ namespace Roseu7.ImportGuard
             return InspectionCache.Hex(hash.Hash);
         }
 
-        static bool IsMetaPath(string path) => path.Trim().TrimEnd('.', ' ').EndsWith(".meta", StringComparison.OrdinalIgnoreCase);
-
-        internal static string RejectionText(string path) => IsMetaPath(path)
-            ? $"書き込み先が.metaのため除外しました: {path}"
-            : $"プロジェクトの外を指すため除外しました: {path}";
-
         static bool DifferentExtension(string path, string existing) => existing != null &&
             !string.Equals(Path.GetExtension(path.TrimEnd('.', ' ')), Path.GetExtension(existing), StringComparison.OrdinalIgnoreCase);
 
@@ -496,14 +489,6 @@ namespace Roseu7.ImportGuard
         // package.jsonは依存先を変えてコードを取りに行かせられるので対象に残す
         static bool IsGuardedExisting(string existing) => existing != null &&
             (HasTargetExtension(existing) || string.Equals(Path.GetFileName(existing), "package.json", StringComparison.OrdinalIgnoreCase));
-
-        /// <summary>pathnameをプロジェクト相対の / 区切りにそろえる。プロジェクトの外を指すならnull</summary>
-        static string NormalizeInProject(string pathname)
-        {
-            var full = Path.GetFullPath(Path.Combine(ProjectRoot, pathname));
-            if (!full.StartsWith(ProjectRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)) return null;
-            return Path.GetRelativePath(ProjectRoot, full).Replace('\\', '/');
-        }
 
         // パッケージ名は長いことが多く、パスの長さの上限に当たりやすいのでフォルダ名には入れずinfo.jsonに持つ
         static string CreateBatchDir()
@@ -632,9 +617,9 @@ namespace Roseu7.ImportGuard
                 if (length > remaining) throw new InvalidDataException("追加対象の合計が512MBを超えるため、保留したまま追加を中止しました。");
                 remaining -= length;
                 var asset = Inspection.ReadExact(reader, (int)length);
-                var dest = RestorePath(meta) ?? NormalizeInProject(rel);
+                var dest = PackagePath.Normalize(ProjectRoot, RestorePath(meta) ?? rel);
                 if (dest == null || dest.StartsWith("PackageQuarantine/", StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException($"書き込み先がプロジェクトの外か保留先のフォルダの中なので追加を中止しました: {rel}");
+                    throw new InvalidDataException($"書き込み先が不正か保留先のフォルダ内のため追加を中止しました: {rel}");
                 var destFull = Path.Combine(ProjectRoot, dest);
                 var overwrite = File.Exists(destFull);
                 yield return new AddItem
@@ -923,7 +908,7 @@ namespace Roseu7.ImportGuard
             if (batch.Rejected.Count > 0)
             {
                 sb.AppendLine("読み込みから除外した項目:");
-                foreach (var r in batch.Rejected) sb.AppendLine("- " + RejectionText(r));
+                foreach (var r in batch.Rejected) sb.AppendLine("- " + PackagePath.RejectionText(r));
             }
             if (inspection != null) sb.Append(inspection);
             if (!string.IsNullOrEmpty(scanResult))

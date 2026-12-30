@@ -297,10 +297,19 @@ namespace Roseu7.ImportGuard
             var (at, length) = Blob("#Blob", Cell(TypeSpec, row, 0));
             if (length == 0) throw new InvalidDataException();
             if (b[at] != 0x15) return ("", "", 0);
-            var end = at + length;
-            at += 2;
-            var value = Compressed(ref at);
+            return TypeDefinition(at, at + length);
+        }
+
+        (string Ns, string Name, int Def) TypeDefinition(int at, int end)
+        {
+            // GENERICINSTの先頭にあるCLASS/VALUETYPEだけを読む。型引数自体は生成されない。
+            var generic = b[at] == 0x15;
+            if (generic) at++;
+            if (at >= end || b[at] != 0x12 && b[at] != 0x11) return ("", "", 0);
+            at++;
             if (at >= end) throw new InvalidDataException();
+            var value = Compressed(ref at);
+            if (at > end || generic && at >= end) throw new InvalidDataException();
             var tables = Coded["TDR"].Tables;
             return (value & 3) < 2 ? TypeName(tables[value & 3], value >> 2) : ("", "", 0);
         }
@@ -704,6 +713,9 @@ namespace Roseu7.ImportGuard
             var literalNames = false;
             var typeLiteral = false;
             (string Ns, string Name, int Def) argument = default; // 直前の型引数かtypeofの型
+            (string Ns, string Name, int Def) xmlTarget = default;
+            Dictionary<int, (string Ns, string Name, int Def)> xmlLocals = null;
+            var xmlStoreAt = -1;
             void Call(int method)
             {
                 Spend();
@@ -775,7 +787,10 @@ namespace Roseu7.ImportGuard
             {
                 if (ns == "System.Diagnostics" && type == "ProcessStartInfo" && name.StartsWith("get_", StringComparison.Ordinal)) return false;
                 if (name.StartsWith("get_", StringComparison.Ordinal) || name.StartsWith("set_", StringComparison.Ordinal)) name = name.Substring(4);
+                var message = ns == "UnityEngine" && CodeRules.IsMessage(name);
                 var named = constant && CodeRules.Invokers.Contains(name);
+                // 引数が複数あると、最後に積んだ文字列は送信するデータかもしれない。
+                if (message && named && lastStringEnd == at - 1 && ParameterCount(row, out _, out _) != 1) named = false;
                 if (named)
                 {
                     var text = CodeRules.NameIn(literals[literals.Count - 1]);
@@ -785,17 +800,51 @@ namespace Roseu7.ImportGuard
                 var unity = ns == "UnityEngine" || ns.StartsWith("UnityEditor", StringComparison.Ordinal);
                 var loader = unity && CallGraph.IsLoader(type, name);
                 var maker = unity && CallGraph.Makers.Contains(name);
+                var typed = CodeRules.TypedCalls.TryGetValue(name, out var call) && CodeRules.MatchesOwner(ns + "." + type, call.Owner);
+                if (type == "XmlSerializer" && ns + "." + type == CodeRules.XmlSerializer)
+                {
+                    // 同じメソッドで作ったシリアライザーが読み込む型。作っただけでは初期化しない。
+                    if (name == ".ctor")
+                    {
+                        // 最適化で別のシリアライザーが評価スタックに残る。直後にpopする結果で上書きしない。
+                        if (at + 4 < end && b[at + 4] == 0x26) return true;
+                        xmlTarget = argument;
+                        xmlStoreAt = at + 4;
+                        return true;
+                    }
+                    if (name == "Deserialize")
+                    {
+                        typed = true;
+                        argument = xmlTarget;
+                        xmlTarget = default;
+                        call.Use = CodeRules.TypeUse.Construct;
+                    }
+                }
+                if (typed && !string.IsNullOrEmpty(argument.Name))
+                {
+                    if (argument.Def != 0)
+                    {
+                        Initialize(argument.Def);
+                        if (call.Use == CodeRules.TypeUse.Construct)
+                            foreach (var m in Named(argument.Def, ".ctor")) Call(m);
+                        if (call.Use == CodeRules.TypeUse.Load)
+                            foreach (var entry in CallGraph.LoadedCalls)
+                                foreach (var m in Named(argument.Def, entry)) Call(m);
+                    }
+                    else if (call.Use == CodeRules.TypeUse.Load) outsideCalls.Add("@" + FullName(argument));
+                    else outsideCalls.Add(FullName(argument) + (call.Use == CodeRules.TypeUse.Initialize ? ":.cctor" : ":.ctor"));
+                }
                 // 型名の読み取りと上限の消費は命令の位置で行い、外部参照に残るときだけ連結する。
-                if (loader || maker && argument.Name != null)
-                    outsideCalls.Add(argument.Name == null ? "@" : argument.Ns.Length == 0 ? "@" + argument.Name : "@" + argument.Ns + "." + argument.Name);
+                if (loader || maker && !string.IsNullOrEmpty(argument.Name))
+                    outsideCalls.Add(string.IsNullOrEmpty(argument.Name) ? "@" : "@" + FullName(argument));
                 var certificate = name == "ServerCertificateValidationCallback" || name == "ServerCertificateCustomValidationCallback";
                 if (certificate)
                     member.hits.Add(new CodeHit { kind = CodeKind.Network, what = "通信相手の証明書の確認を変える", strong = true });
                 var reflection = ns == "System" && type == "Type" && (name == "GetMethod" || name == "InvokeMember" || name == "GetType" && FirstParameter(row) == 0x0E);
-                if (reflection && !constant)
-                    member.hits.Add(new CodeHit { kind = CodeKind.Reflection, what = name });
+                if (reflection && !constant || message && (!named || lastStringEnd != at - 1))
+                    member.hits.Add(new CodeHit { kind = CodeKind.Reflection, what = name, reviewOnAdd = true });
                 var api = CodeRules.Find(ns, type, name);
-                if (api == null) return certificate || reflection || loader || maker || CodeRules.Invokers.Contains(name);
+                if (api == null) return certificate || reflection || loader || maker || typed || CodeRules.Invokers.Contains(name);
                 if (type == "Activator" && name == "CreateInstance")
                 {
                     // CreateInstance<T>()、typeof(T)、直接書いた型名は呼び出し先が決まっている。
@@ -806,14 +855,15 @@ namespace Roseu7.ImportGuard
                 if ((type == "FileStream" || type == "File" && name == "Open") && numberCount > 1 && secondNumber == 1) return true;
                 // SpecialFolderの名前はコンパイルすると番号になる（7と24がスタートアップ）
                 if (name == "GetFolderPath" && (number == 7 || number == 24)) member.hits.Add(new CodeHit { kind = CodeKind.Startup, what = "スタートアップのフォルダ", strong = true });
-                var strong = api.Kind == CodeKind.Credentials;
+                var strong = api.AlwaysReview(name);
                 if (api.Kind == CodeKind.DynamicCode && name == "Load")
                 {
                     var parameter = FirstParameter(row);
                     if (parameter == 0x0E && constant) return true;
                     strong = parameter == 0x1D; // バイト列から読み込む
                 }
-                member.hits.Add(new CodeHit { kind = api.Kind, what = name == ".ctor" ? type : $"{type}.{name}", strong = strong });
+                member.hits.Add(new CodeHit { kind = api.Kind, what = name == ".ctor" ? type : $"{type}.{name}", strong = strong,
+                    reviewOnAdd = api.Kind == CodeKind.Reflection && type == "Binder" });
                 return true;
             }
 
@@ -821,6 +871,29 @@ namespace Roseu7.ImportGuard
             {
                 Spend();
                 if (member.hits.Count > 50000 || numberCount > 500000) throw new InspectionLimitException("メソッド内の解析量");
+                if (xmlStoreAt == at || xmlLocals != null)
+                {
+                    // コンストラクタ直後にローカルへ退避した場合は、その変数から読んだときだけ結び付ける。
+                    var opcode = b[at] == 0xFE ? 0xFE00 | b[at + 1] : b[at];
+                    int slot = opcode switch
+                    {
+                        >= 0x06 and <= 0x0D => (opcode - 0x06) % 4, // ldloc.0～3 / stloc.0～3
+                        0x11 or 0x13 => b[at + 1],
+                        0xFE0C or 0xFE0E => U16(at + 2),
+                        _ => -1
+                    };
+                    if (slot >= 0 && opcode is >= 0x0A and <= 0x0D or 0x13 or 0xFE0E)
+                    {
+                        if (at == xmlStoreAt)
+                        {
+                            xmlLocals ??= new Dictionary<int, (string, string, int)>();
+                            xmlLocals[slot] = xmlTarget;
+                            xmlTarget = default;
+                        }
+                        else xmlLocals?.Remove(slot);
+                    }
+                    else if (slot >= 0 && xmlLocals != null && xmlLocals.TryGetValue(slot, out var saved)) xmlTarget = saved;
+                }
                 var dispatchVirtual = b[at] == 0x6F || (b[at] == 0xFE && b[at + 1] == 0x07); // callvirt / ldvirtftn
                 var op = b[at] == 0xFE ? TwoByte[b[++at]] : OneByte[b[at]];
                 if (b[at] >= 0x16 && b[at] <= 0x1F)
@@ -878,15 +951,17 @@ namespace Roseu7.ImportGuard
                         var table = (int)(token >> 24);
                         var row = (int)(token & 0xFFFFFF);
                         Target(table, row, dispatchVirtual);
-                        if (op == OperandType.InlineTok && table <= TypeDef) argument = TypeName(table, row);
+                        if (op == OperandType.InlineTok && (table <= TypeDef || table == TypeSpec)) argument = TypeName(table, row);
                         if (op == OperandType.InlineMethod)
                         {
                             constant = false;
                             literalNames = false;
                             numberCount = 0;
-                            // typeofは「型を積む → GetTypeFromHandle」の順になる
-                            typeLiteral = table == MemberRef && Text(MemberRef, row, 1) == "GetTypeFromHandle";
-                            if (!typeLiteral) argument = default;
+                            // typeof(T).TypeHandleでは次の呼び出しまで元の型を保持する。
+                            var method = table == MemberRef ? Text(MemberRef, row, 1) : null;
+                            var typeHandle = typeLiteral && method == "get_TypeHandle";
+                            typeLiteral = method == "GetTypeFromHandle";
+                            if (!typeLiteral && !typeHandle) argument = default;
                         }
                         at += 4;
                         break;
@@ -904,10 +979,8 @@ namespace Roseu7.ImportGuard
         (string Ns, string Name, int Def) Instantiated(int blob)
         {
             var (at, length) = Blob("#Blob", blob);
-            if (length < 4 || b[at + 1] != 1 || b[at + 2] != 0x12 && b[at + 2] != 0x11) return default;
-            at += 3;
-            var value = Compressed(ref at);
-            return (value & 3) < 2 ? TypeName(Coded["TDR"].Tables[value & 3], value >> 2) : default;
+            if (length < 4 || b[at] != 0x0A || b[at + 1] != 1) return default;
+            return TypeDefinition(at + 2, at + length);
         }
 
         // 標準のDLLへの呼び出しは数が多く、保留したファイルにはつながらないので記録しない
@@ -967,12 +1040,18 @@ namespace Roseu7.ImportGuard
 
         IEnumerable<int> Named(int type, string name) => methods.TryGetValue((type, name), out var list) ? list : Enumerable.Empty<int>();
 
+        int ParameterCount(int memberRef, out int at, out int end)
+        {
+            var signature = Blob("#Blob", Cell(MemberRef, memberRef, 2));
+            at = signature.Start;
+            end = at + signature.Length;
+            if ((b[at++] & 0x10) != 0) Compressed(ref at);
+            return Compressed(ref at);
+        }
+
         int FirstParameter(int memberRef)
         {
-            var (at, length) = Blob("#Blob", Cell(MemberRef, memberRef, 2));
-            var end = at + length;
-            if ((b[at++] & 0x10) != 0) Compressed(ref at);
-            if (Compressed(ref at) == 0) return 0;
+            if (ParameterCount(memberRef, out var at, out var end) == 0) return 0;
             // 戻り値の型を読み飛ばす。ここで見るメソッドの戻り値は、クラスか組み込みの型
             var type = b[at++];
             if (type == 0x12 || type == 0x11) Compressed(ref at);
